@@ -21,6 +21,36 @@
   var MAX_ROWS = 500;
   var SAVE_COALESCE_MS = 1000;
 
+  /**
+   * Deterministic feed ordering: newest event first.
+   *
+   * Primary key is `eventTime` (epoch ms, the moment the event happened per the
+   * official payload) so an in-progress review does not jump when it resolves and
+   * a later inning always sits above an earlier one. The `id` tiebreaker makes
+   * equal timestamps stable across re-renders and polls, which is what stops
+   * rows from shuffling around ("events jumping all over the feed").
+   */
+  function cmpEntries(a, b) {
+    var ta = (a && typeof a.eventTime === 'number') ? a.eventTime : null;
+    var tb = (b && typeof b.eventTime === 'number') ? b.eventTime : null;
+    if (ta != null && tb != null) {
+      if (tb !== ta) return tb - ta; // newest event first
+    } else {
+      // Legacy rows without an eventTime fall back to the ISO timestamp string
+      // (lexical order == chronological for Z-suffixed ISO, newest first).
+      var sa = String((a && a.timestamp) || '');
+      var sb = String((b && b.timestamp) || '');
+      if (sb > sa) return 1;  // b is newer → b first
+      if (sb < sa) return -1; // a is newer → a first
+    }
+    // Deterministic tiebreaker so equal timestamps never shuffle between renders.
+    var ia = (a && a.id) || '';
+    var ib = (b && b.id) || '';
+    if (ia < ib) return -1;
+    if (ia > ib) return 1;
+    return 0;
+  }
+
   function emptyLog(dateStr) {
     return {
       v: 1,
@@ -47,9 +77,7 @@
       seen[row.id] = true;
       deduped.push(row);
     });
-    deduped.sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    deduped.sort(cmpEntries);
     return {
       v: 1,
       date: dateStr,
@@ -116,9 +144,7 @@
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(function (x, y) {
-      return String(y.timestamp || '').localeCompare(String(x.timestamp || ''));
-    });
+    merged.entries.sort(cmpEntries);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;
@@ -249,6 +275,7 @@
     normalize: normalize,
     subscribe: subscribe,
     probeServer: probeServer,
+    cmpEntries: cmpEntries,
     isServerAvailable: function () { return serverAvailable === true; },
     PREFIX: PREFIX,
     MAX_ROWS: MAX_ROWS,

@@ -17,8 +17,14 @@
 (function (global) {
   'use strict';
 
-  var LIVE_SCAN_MS = 20000;
-  var IDLE_SCAN_MS = 60000;
+  // Polling cadence. The feed/`fields` projection is already lean and the host
+  // is preconnected, so the dominant latency lever is the poll interval. We poll
+  // as fast as is safe against the keyless StatsAPI: every 10 s while any game is
+  // Live (the `scheduleNextScan` adaptive branch picks this), and relax to 30 s
+  // when the slate is idle. The client still honours HTTP 429 backoff, so a busy
+  // day can only slow us down, never storm the API.
+  var LIVE_SCAN_MS = 10000;
+  var IDLE_SCAN_MS = 30000;
   var SOUND_COOLDOWN_MS = 2500;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
@@ -183,8 +189,13 @@
   /* ---------------------------------------------------------------- sound */
 
   /**
-   * A gentle synthesized raindrop chime: three soft sine drops blooming into a
-   * warm two-note chime with a short echo. Pure WebAudio, no asset, ~1.2 s.
+   * A pleasant, soft rain-drop chime for new alerts (~3 s). Five gentle water
+   * "plinks" spaced across three seconds — each a sine whose pitch falls like a
+   * drop hitting water, with a fast attack and a long exponential tail — run
+   * through a low-pass filter so it reads as warm and natural rather than a
+   * beep. Pure WebAudio, no asset, safe to leave on all day for a whole season.
+   * The `SOUND_COOLDOWN_MS` gate stops a burst of simultaneous alerts from
+   * stacking into a wall of sound.
    */
   function chime() {
     if (!soundOn) return;
@@ -198,33 +209,40 @@
       if (audioCtx.state === 'suspended') audioCtx.resume();
       var ctx = audioCtx;
       var start = ctx.currentTime;
-      var drops = [0, 0.06, 0.12];
-      drops.forEach(function (offset, i) {
+
+      // Warmth: a gentle low-pass on the whole mix.
+      var lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2600;
+      lp.Q.value = 0.4;
+      var master = ctx.createGain();
+      master.gain.value = 0.9;
+      lp.connect(master).connect(ctx.destination);
+
+      // A soft drop: pitch falls from `from` to `to` Hz, attack 6 ms, tail ~0.7 s.
+      function drop(at, from, to, peak) {
         var osc = ctx.createOscillator();
         var gain = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(880 + i * 120, start + offset);
-        osc.frequency.exponentialRampToValueAtTime(560 + i * 60, start + offset + 0.18);
-        gain.gain.setValueAtTime(0.0001, start + offset);
-        gain.gain.exponentialRampToValueAtTime(0.09, start + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.35);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(start + offset);
-        osc.stop(start + offset + 0.4);
-      });
-      [659.25, 987.77].forEach(function (freq, i) {
-        var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        var at = start + 0.28 + i * 0.18;
+        osc.frequency.setValueAtTime(from, at);
+        osc.frequency.exponentialRampToValueAtTime(to, at + 0.18);
         gain.gain.setValueAtTime(0.0001, at);
-        gain.gain.exponentialRampToValueAtTime(0.12, at + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.75);
-        osc.connect(gain).connect(ctx.destination);
+        gain.gain.exponentialRampToValueAtTime(peak, at + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.7);
+        osc.connect(gain).connect(lp);
         osc.start(at);
-        osc.stop(at + 0.8);
-      });
+        osc.stop(at + 0.75);
+      }
+
+      // Five drops across ~3 s, alternating pitch so it feels like rainfall.
+      var drops = [
+        [0.00, 1320, 540, 0.10],
+        [0.42, 1040, 470, 0.085],
+        [0.84, 1480, 600, 0.075],
+        [1.50, 900, 430, 0.07],
+        [2.40, 1180, 520, 0.07],
+      ];
+      drops.forEach(function (d) { drop(start + d[0], d[1], d[2], d[3]); });
     } catch (err) {
       console.warn('ReplayFeed: chime unavailable', err);
     }
@@ -362,9 +380,14 @@
     });
     fresh.forEach(function (row) { seenIds[row.id] = true; });
 
+    // Sound for every event we surface as an alert: manager/crew-chief/umpire
+    // reviews, boundary calls, official-scorer pending rulings and official
+    // scoring changes. ABS pitch challenges and raw data-quality irregularities
+    // are tracked but deliberately NOT chimed, to keep the alert channel focused
+    // on what a human wants to hear all season. The run-at-risk branch below adds
+    // a desktop notification on top of the chime.
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'abs' && row.category !== 'scoring_change' &&
-        row.category !== 'irregularity';
+      return row.category !== 'abs' && row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
     if (alertable.length || riskNow.length) {
@@ -586,7 +609,10 @@
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    if (e.reviewType) bits.push('code ' + e.reviewType);
+    // Note: raw protocol fields (reviewType / challengeTeamId / inProgress /
+    // isOverturned) are intentionally NOT echoed on the card — those are payload
+    // internals, not reader-facing facts. The reader gets the human label, the
+    // official outcome, the score tracker and the official source link instead.
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
@@ -602,7 +628,9 @@
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
-          UI.esc(e.outcome || e.label || '') + '</span></div>' +
+          UI.esc(e.outcome || e.label || '') + '</span>' +
+          (e.timestamp ? ' <span class="evt-time" title="Event time (when it happened, per the official feed)">' +
+            UI.esc(UI.formatTime(e.timestamp)) + '</span>' : '') + '</div>' +
       '</div>' +
       '<div>' + UI.esc(e.description || e.reason || '') + '</div>' +
       (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
@@ -620,9 +648,10 @@
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    var rows = allEntries().filter(matchesTab).sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    // Newest event first. `FeedLog.cmpEntries` orders by the stable official
+    // event time (eventTime) with an id tiebreaker, so rows never shuffle
+    // around as new polls land — the fix for "events jumping all over the feed".
+    var rows = allEntries().filter(matchesTab).sort(FeedLog.cmpEntries);
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;

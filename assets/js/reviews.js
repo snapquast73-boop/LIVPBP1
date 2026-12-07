@@ -106,6 +106,37 @@
     return r.inProgress === false ? 'Resolved' : 'Unknown';
   }
 
+  /**
+   * Parse an official ISO timestamp (e.g. a play's `about.startTime`) to epoch
+   * milliseconds. Returns `null` when the value is missing or unparseable so the
+   * caller can fall through to a more precise source instead of guessing.
+   */
+  function parseTime(iso) {
+    if (!iso) return null;
+    var ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  /**
+   * The moment an event took place, taken from the official payload — never the
+   * moment we happened to retrieve it. A whole-play review uses the play's
+   * `about.startTime`; a pitch-level review prefers the exact pitch's
+   * `playEvents[i].startTime` when the payload carries it. `about.endTime` is
+   * only a last-resort fallback because it is absent while a play is in progress
+   * and only appears afterwards — sorting on it makes completed plays jump to a
+   * new position, which is the "events moving all over the feed" bug.
+   */
+  function eventTimeFor(about, play, playIndex) {
+    var pitchStart = (playIndex !== null && playIndex !== undefined)
+      ? parseTime(play && play.playEvents && play.playEvents[playIndex]
+        && play.playEvents[playIndex].startTime)
+      : null;
+    if (pitchStart != null) return pitchStart;
+    var playStart = parseTime(about && about.startTime);
+    if (playStart != null) return playStart;
+    return parseTime(about && about.endTime);
+  }
+
   /* --------------------------------------------------------------- counters */
 
   function counterSnapshot(feed) {
@@ -350,6 +381,8 @@
           possible.home = Math.max(0, possible.home);
         }
 
+        var eventMs = eventTimeFor(about, play, d.playIndex);
+
         var entry = {
           id: String(gamePk) + ':' + (about.atBatIndex === undefined ? playIdx : about.atBatIndex) +
             ':' + (d.scope === 'play' ? 'play' : 'pitch' + d.playIndex) + ':' + (cls.code || 'x'),
@@ -361,6 +394,13 @@
           inning: about.inning === undefined ? null : about.inning,
           halfInning: half,
           atBatIndex: about.atBatIndex === undefined ? playIdx : about.atBatIndex,
+          // Event time is the moment the play/pitch happened (official payload),
+          // not when we polled. Sorting on this keeps the feed stable: an in-
+          // progress challenge stays put when it resolves, and a later inning
+          // always sits above an earlier one. `eventTime` is the epoch-ms sort
+          // key; `timestamp` is its human-readable ISO form shown on the card.
+          eventTime: eventMs != null ? eventMs : 0,
+          timestamp: eventMs != null ? new Date(eventMs).toISOString() : (gameData.gameDate || ''),
           batter: {
             id: (play.matchup && play.matchup.batter && play.matchup.batter.id) || null,
             name: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
@@ -393,7 +433,6 @@
           countersSummary: countersSummary(counters, awayAbbr, homeAbbr),
           counters: counters,
           gameStatus: (gameData.status && gameData.status.detailedState) || '',
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
         };
 
         if (d.playIndex !== null && d.playIndex !== undefined) {
@@ -464,7 +503,8 @@
             id: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.id) || null,
             name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
           },
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          eventTime: (function () { var ms = eventTimeFor(about, play, null); return ms != null ? ms : 0; })(),
+          timestamp: (function () { var ms = eventTimeFor(about, play, null); return ms != null ? new Date(ms).toISOString() : (gameData.gameDate || ''); })(),
           note: 'A pending official-scorer ruling decides how the play is charged; ' +
             'it never removes a run from the score.',
         });
@@ -511,6 +551,9 @@
         errors: errorRunners,
         inning: about.inning,
         halfInning: about.halfInning,
+        // Official moment the play happened — used to time a scoring change by
+        // the event, not by the poll that happened to observe it.
+        startTime: about.startTime || null,
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
       };
     });
@@ -557,7 +600,12 @@
           to: { event: after.event, eventType: after.eventType, isOut: after.isOut },
           description: after.description,
           scoreActual: { away: after.awayScore, home: after.homeScore },
-          timestamp: new Date().toISOString(),
+          // Time the change by the play that was reclassified, not by the poll
+          // that observed it — so it stays put in the feed instead of jumping.
+          eventTime: parseTime(after.startTime) != null ? parseTime(after.startTime) : 0,
+          timestamp: parseTime(after.startTime) != null
+            ? new Date(parseTime(after.startTime)).toISOString()
+            : new Date().toISOString(),
           note: 'Observed by diffing consecutive StatsAPI polls; the payload carries no ' +
             'scoring-change marker.',
         });
@@ -577,7 +625,11 @@
           label: 'Payload edit without reclassification',
           detail: 'Description/RBI/score changed with no change to the official ' +
             'classification (' + (before.eventType || '?') + '). Not corrected or hidden.',
-          timestamp: new Date().toISOString(),
+          eventTime: parseTime(before.startTime || after.startTime) != null
+            ? parseTime(before.startTime || after.startTime) : 0,
+          timestamp: parseTime(before.startTime || after.startTime) != null
+            ? new Date(parseTime(before.startTime || after.startTime)).toISOString()
+            : new Date().toISOString(),
         });
       }
     });
@@ -593,7 +645,11 @@
         category: 'irregularity',
         label: 'Play disappeared from payload',
         detail: 'Play ' + key + ' was present in the previous poll and is absent now.',
-        timestamp: new Date().toISOString(),
+        eventTime: parseTime(prev.plays[key] && prev.plays[key].startTime) != null
+          ? parseTime(prev.plays[key] && prev.plays[key].startTime) : 0,
+        timestamp: parseTime(prev.plays[key] && prev.plays[key].startTime) != null
+          ? new Date(parseTime(prev.plays[key] && prev.plays[key].startTime)).toISOString()
+          : new Date().toISOString(),
       });
     });
 
