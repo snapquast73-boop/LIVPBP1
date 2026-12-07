@@ -17,14 +17,10 @@
 (function (global) {
   'use strict';
 
-  // Polling cadence. The feed/`fields` projection is already lean and the host
-  // is preconnected, so the dominant latency lever is the poll interval. We poll
-  // as fast as is safe against the keyless StatsAPI: every 10 s while any game is
-  // Live (the `scheduleNextScan` adaptive branch picks this), and relax to 30 s
-  // when the slate is idle. The client still honours HTTP 429 backoff, so a busy
-  // day can only slow us down, never storm the API.
-  var LIVE_SCAN_MS = 10000;
-  var IDLE_SCAN_MS = 30000;
+  // Five-second live cadence is an app polling target, not an MLB delivery SLA.
+  // MLB's HTTP 429 quiet window always overrides it.
+  var LIVE_SCAN_MS = 5000;
+  var IDLE_SCAN_MS = 60000;
   var SOUND_COOLDOWN_MS = 2500;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
@@ -59,12 +55,13 @@
   var scanTimer = null;
   var ticker = null;
   var countdown = 0;
+  var scoringLogTab = 'all';
   var scanning = false;
   var latestScan = 0;
   var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
   var lastChimeAt = 0;
-  var seenIds = {};
+  var seenEntries = {};
   var audioCtx = null;
   var registryReady = Promise.resolve();
 
@@ -110,8 +107,8 @@
   }
 
   function rebuildSeen() {
-    seenIds = {};
-    (log.entries || []).forEach(function (row) { seenIds[row.id] = true; });
+    seenEntries = {};
+    (log.entries || []).forEach(function (row) { seenEntries[row.id] = row; });
   }
 
   function syncDateUI() {
@@ -168,7 +165,7 @@
       soundBtn.addEventListener('click', function () {
         soundOn = !soundOn;
         localStorage.setItem('livpbp_sound', soundOn ? '1' : '0');
-        if (soundOn) chime(); // user gesture: also unlocks the audio context
+        if (soundOn) chime(true); // user gesture: preview and unlock the audio context
         paintButtons();
       });
     }
@@ -188,19 +185,11 @@
 
   /* ---------------------------------------------------------------- sound */
 
-  /**
-   * A pleasant, soft rain-drop chime for new alerts (~3 s). Five gentle water
-   * "plinks" spaced across three seconds — each a sine whose pitch falls like a
-   * drop hitting water, with a fast attack and a long exponential tail — run
-   * through a low-pass filter so it reads as warm and natural rather than a
-   * beep. Pure WebAudio, no asset, safe to leave on all day for a whole season.
-   * The `SOUND_COOLDOWN_MS` gate stops a burst of simultaneous alerts from
-   * stacking into a wall of sound.
-   */
-  function chime() {
+  /** A soft three-second rain-drop chime made with WebAudio, no audio asset. */
+  function chime(forcePreview) {
     if (!soundOn) return;
     var now = Date.now();
-    if (now - lastChimeAt < SOUND_COOLDOWN_MS) return;
+    if (!forcePreview && now - lastChimeAt < SOUND_COOLDOWN_MS) return;
     lastChimeAt = now;
     try {
       var Ctx = window.AudioContext || window.webkitAudioContext;
@@ -209,40 +198,32 @@
       if (audioCtx.state === 'suspended') audioCtx.resume();
       var ctx = audioCtx;
       var start = ctx.currentTime;
-
-      // Warmth: a gentle low-pass on the whole mix.
-      var lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 2600;
-      lp.Q.value = 0.4;
-      var master = ctx.createGain();
-      master.gain.value = 0.9;
-      lp.connect(master).connect(ctx.destination);
-
-      // A soft drop: pitch falls from `from` to `to` Hz, attack 6 ms, tail ~0.7 s.
-      function drop(at, from, to, peak) {
+      [0, 0.32, 0.68].forEach(function (offset, i) {
         var osc = ctx.createOscillator();
         var gain = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(from, at);
-        osc.frequency.exponentialRampToValueAtTime(to, at + 0.18);
+        osc.frequency.setValueAtTime(1046 - i * 92, start + offset);
+        osc.frequency.exponentialRampToValueAtTime(740 - i * 48, start + offset + 0.3);
+        gain.gain.setValueAtTime(0.0001, start + offset);
+        gain.gain.exponentialRampToValueAtTime(0.045, start + offset + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.85);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start + offset);
+        osc.stop(start + offset + 0.9);
+      });
+      [659.25, 880].forEach(function (freq, i) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        var at = start + 1.05 + i * 0.25;
         gain.gain.setValueAtTime(0.0001, at);
-        gain.gain.exponentialRampToValueAtTime(peak, at + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.7);
-        osc.connect(gain).connect(lp);
+        gain.gain.exponentialRampToValueAtTime(0.055, at + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.75);
+        osc.connect(gain).connect(ctx.destination);
         osc.start(at);
-        osc.stop(at + 0.75);
-      }
-
-      // Five drops across ~3 s, alternating pitch so it feels like rainfall.
-      var drops = [
-        [0.00, 1320, 540, 0.10],
-        [0.42, 1040, 470, 0.085],
-        [0.84, 1480, 600, 0.075],
-        [1.50, 900, 430, 0.07],
-        [2.40, 1180, 520, 0.07],
-      ];
-      drops.forEach(function (d) { drop(start + d[0], d[1], d[2], d[3]); });
+        osc.stop(at + 1.8);
+      });
     } catch (err) {
       console.warn('ReplayFeed: chime unavailable', err);
     }
@@ -374,20 +355,27 @@
       });
     });
 
-    // New rows trigger the sound / notification, once per row.
+    // New events and official review-state transitions are alertable. Poll-only
+    // field changes such as challenge counters do not repeatedly chime.
     var fresh = collected.filter(function (row) {
-      return row && row.id && !seenIds[row.id];
+      if (!row || !row.id) return false;
+      var previous = seenEntries[row.id];
+      if (!previous) return true;
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
+        (previous.inProgress !== row.inProgress || previous.isOverturned !== row.isOverturned ||
+          previous.outcome !== row.outcome || previous.runsAtRisk !== row.runsAtRisk ||
+          JSON.stringify(previous.scoreActual) !== JSON.stringify(row.scoreActual) ||
+          JSON.stringify(previous.possibleAfter) !== JSON.stringify(row.possibleAfter));
     });
-    fresh.forEach(function (row) { seenIds[row.id] = true; });
+    collected.forEach(function (row) {
+      if (row && row.id) seenEntries[row.id] = row;
+    });
 
-    // Sound for every event we surface as an alert: manager/crew-chief/umpire
-    // reviews, boundary calls, official-scorer pending rulings and official
-    // scoring changes. ABS pitch challenges and raw data-quality irregularities
-    // are tracked but deliberately NOT chimed, to keep the alert channel focused
-    // on what a human wants to hear all season. The run-at-risk branch below adds
-    // a desktop notification on top of the chime.
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'abs' && row.category !== 'irregularity';
+      // Sound covers the alert categories (including ABS challenges), but the
+      // official-scoring log and data-quality notes remain deliberately quiet.
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
+        row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
     if (alertable.length || riskNow.length) {
@@ -442,9 +430,29 @@
     }));
   }
 
+  function eventSortValue(row) {
+    if (!row || (row.timestampSource !== 'about.endTime' &&
+      row.timestampSource !== 'about.startTime')) return null;
+    var eventTime = row.timestamp ? Date.parse(row.timestamp) : NaN;
+    return Number.isFinite(eventTime) ? eventTime : null;
+  }
+
+  function newestEventFirst(a, b) {
+    var at = eventSortValue(a);
+    var bt = eventSortValue(b);
+    if (at !== bt) {
+      if (at === null) return 1;
+      if (bt === null) return -1;
+      return bt - at;
+    }
+    // Keep equal-second records in a stable order through refreshes and rescans.
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
   function renderAll() {
     renderStats();
     renderTabs();
+    renderScoringLog();
     renderActiveStrip();
     renderBanner();
     renderFeed();
@@ -457,12 +465,16 @@
     if (!el) return;
     var entries = allEntries().filter(function (e) { return e.category !== 'irregularity'; });
     var nonAbs = entries.filter(function (e) {
-      return e.category !== 'abs' && e.category !== 'scoring_change';
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending';
     });
     var abs = entries.filter(function (e) { return e.category === 'abs'; });
-    var active = entries.filter(function (e) { return e.inProgress; });
+    var active = entries.filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    });
     var risk = entries.filter(function (e) { return e.runsAtRisk > 0; });
     var changes = entries.filter(function (e) { return e.category === 'scoring_change'; });
+    var pending = entries.filter(function (e) { return e.category === 'os_pending'; });
     var flagged = allEntries().filter(function (e) { return e.category === 'irregularity'; });
 
     var boxes = [
@@ -470,6 +482,7 @@
       ['ABS Challenges', abs.length],
       ['Under Review', active.length],
       ['Runs at Risk', risk.length],
+      ['Official Scoring Pending', pending.length],
       ['✏️ Scoring Changes', changes.length],
       ['Flagged', flagged.length],
     ];
@@ -485,6 +498,74 @@
     }).join('');
   }
 
+  function eventTimeCell(entry) {
+    if (!entry || !entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<time datetime="' + UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time>';
+  }
+
+  function scoringLogDetail(entry) {
+    if (entry.category === 'os_pending') return UI.esc(entry.reason || entry.label || '');
+    var from = entry.from && entry.from.event;
+    var to = entry.to && entry.to.event;
+    var detail = (from || '') + (from && to ? ' → ' : '') + (to || '');
+    if (hasScore(entry.scoreActual)) {
+      detail += (detail ? ' · ' : '') + 'Score after play ' + fmtScore(entry.scoreActual);
+    }
+    return UI.esc(detail);
+  }
+
+  function renderScoringLog() {
+    var tabs = document.getElementById('scoring-log-tabs');
+    var list = document.getElementById('scoring-log-list');
+    if (!tabs || !list) return;
+    var pending = allEntries().filter(function (e) { return e.category === 'os_pending'; });
+    var changes = allEntries().filter(function (e) { return e.category === 'scoring_change'; });
+    var selected = scoringLogTab === 'pending' ? pending
+      : (scoringLogTab === 'changes' ? changes : pending.concat(changes));
+    var counts = { all: pending.length + changes.length, pending: pending.length, changes: changes.length };
+    var choices = [
+      { id: 'all', label: 'All scoring records' },
+      { id: 'pending', label: 'Official scoring pending' },
+      { id: 'changes', label: 'Scoring changes' },
+    ];
+    tabs.innerHTML = choices.map(function (item) {
+      return '<button class="tab-btn' + (scoringLogTab === item.id ? ' tab-on' : '') +
+        '" data-scoring-tab="' + item.id + '">' + UI.esc(item.label) +
+        ' <span class="muted">' + counts[item.id] + '</span></button>';
+    }).join('');
+    Array.prototype.forEach.call(tabs.querySelectorAll('[data-scoring-tab]'), function (btn) {
+      btn.addEventListener('click', function () {
+        scoringLogTab = btn.dataset.scoringTab;
+        renderScoringLog();
+      });
+    });
+    selected.sort(newestEventFirst);
+    if (!selected.length) {
+      list.innerHTML = '<div class="empty-state">No official scoring records observed for this date. A record is added only when it appears in the MLB live feed.</div>';
+      return;
+    }
+    list.innerHTML = '<div class="scoring-table-wrap"><table class="scoring-table">' +
+      '<thead><tr><th>Event time</th><th>Game / inning</th><th>Record</th><th>Official detail</th><th>Source</th></tr></thead><tbody>' +
+      selected.map(function (entry) {
+        var type = entry.category === 'os_pending' ? 'Pending ruling' : 'Scoring change';
+        var href = entry.gamePk ? '<a href="' + UI.esc(sourceHref(entry.gamePk)) +
+          '" target="_blank" rel="noopener">MLB feed</a>' : '';
+        var inning = UI.inningLabel(entry.inning, entry.halfInning);
+        return '<tr><td>' + eventTimeCell(entry) + '</td><td>' +
+          UI.esc((entry.awayAbbr || '') + (entry.awayAbbr && entry.homeAbbr ? ' @ ' : '') +
+            (entry.homeAbbr || '')) + (inning ? '<div class="muted small">' + UI.esc(inning) + '</div>' : '') +
+          '</td><td>' + UI.esc(type) + '</td><td>' + scoringLogDetail(entry) +
+          '</td><td>' + href + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
   var TABS = [
     { id: 'all', label: 'All' },
     { id: 'abs', label: 'ABS' },
@@ -493,7 +574,6 @@
     { id: 'boundary', label: 'Boundary Calls' },
     { id: 'active', label: 'Under Review' },
     { id: 'risk', label: '⚠️ Runs at Risk' },
-    { id: 'scoring_change', label: '✏️ Scoring Changes' },
     { id: 'irregularity', label: 'Flagged' },
   ];
 
@@ -516,7 +596,9 @@
   function renderActiveStrip() {
     var el = document.getElementById('active-strip');
     if (!el) return;
-    var active = allEntries().filter(function (e) { return e.inProgress; });
+    var active = allEntries().filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    }).sort(newestEventFirst);
     if (!active.length) {
       el.innerHTML = '';
       return;
@@ -555,41 +637,51 @@
       }).join(' | ') + '</div>';
   }
 
+  function hasScore(score) {
+    return !!score && (typeof score.away === 'number' || typeof score.home === 'number');
+  }
+
   function fmtScore(score) {
-    if (!score || (score.away === null && score.home === null)) return '—';
-    return (score.away === null ? '—' : score.away) + '–' + (score.home === null ? '—' : score.home);
+    if (!hasScore(score)) return '—';
+    return (typeof score.away === 'number' ? score.away : '—') + '–' +
+      (typeof score.home === 'number' ? score.home : '—');
   }
 
   function matchesTab(e) {
     if (currentTab === 'all') {
-      // Uploaded README, verbatim: "**All** (every category except ABS pitch
-      // challenges …)"; ABS has its own tab and its own counter. Session 9a7095ef
-      // flagged PR #27 for deviating from that text — the deviation was reverted,
-      // see COORDINATION.md. Data-quality notes stay on the "Flagged" tab.
-      return e.category !== 'abs' && e.category !== 'irregularity';
+      // ABS, official-scoring records, and data-quality notes each have their
+      // own section; keep the main alert stream focused on review/challenge rows.
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending' && e.category !== 'irregularity';
     }
-    if (currentTab === 'active') return e.inProgress === true;
-    if (currentTab === 'risk') return e.runsAtRisk > 0;
+    if (currentTab === 'active') return e.inProgress === true &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
+    if (currentTab === 'risk') return e.runsAtRisk > 0 &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
     if (currentTab === 'irregularity') return e.category === 'irregularity';
     return e.category === currentTab;
   }
 
   function trackerHtml(e) {
     if (e.category === 'scoring_change') {
-      return '<div class="tracker">' +
+      var changeRows = [
         '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
-          UI.esc(e.from && e.from.event) + '</span></div>' +
+          UI.esc(e.from && e.from.event) + '</span></div>',
         '<div class="tracker-row"><span class="stat-lbl">Final ruling</span><span>' +
-          UI.esc(e.to && e.to.event) + '</span></div>' +
-        '<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
-          UI.esc(fmtScore(e.scoreActual)) + '</span></div>' +
-        '</div>';
+          UI.esc(e.to && e.to.event) + '</span></div>',
+      ];
+      if (hasScore(e.scoreActual)) {
+        changeRows.push('<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
+          UI.esc(fmtScore(e.scoreActual)) + '</span></div>');
+      }
+      return '<div class="tracker">' + changeRows.join('') + '</div>';
     }
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
-    var rows = ['<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-      UI.esc(fmtScore(e.scoreBefore)) + '</span></div>'];
+    // A current snapshot cannot establish that the pre-review score was
+    // captured before the ruling, so omit it rather than imply observation.
+    var rows = [];
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -597,24 +689,22 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span>' +
         '<span class="muted">score impact pending</span></div>');
     }
-    if (e.scoreActual && (e.scoreActual.away !== null || e.scoreActual.home !== null)) {
+    if (hasScore(e.scoreActual)) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
         UI.esc(fmtScore(e.scoreActual)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
   function entryHtml(e) {
     var bits = [];
+    var eventTime = eventTimeCell(e);
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    // Note: raw protocol fields (reviewType / challengeTeamId / inProgress /
-    // isOverturned) are intentionally NOT echoed on the card — those are payload
-    // internals, not reader-facing facts. The reader gets the human label, the
-    // official outcome, the score tracker and the official source link instead.
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
+    if (typeof e.outsAfter === 'number') bits.push(e.outsAfter + ' out(s) after event');
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
 
     return '<article class="feed-card' + (e.runsAtRisk > 0 ? ' risk' : '') +
@@ -628,16 +718,14 @@
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
-          UI.esc(e.outcome || e.label || '') + '</span>' +
-          (e.timestamp ? ' <span class="evt-time" title="Event time (when it happened, per the official feed)">' +
-            UI.esc(UI.formatTime(e.timestamp)) + '</span>' : '') + '</div>' +
+          UI.esc(e.outcome || e.label || '') + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(e.description || e.reason || '') + '</div>' +
+      (eventTime ? '<div class="muted small event-time">Event time · ' + eventTime + '</div>' : '') +
       (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
       trackerHtml(e) +
       (e.counterLine ? '<div class="counter-line">' + UI.esc(e.counterLine) + '</div>' : '') +
       (e.countersSummary ? '<div class="muted small">' + UI.esc(e.countersSummary) + '</div>' : '') +
-      (e.note ? '<div class="muted small">' + UI.esc(e.note) + '</div>' : '') +
       (e.gamePk ? '<div class="muted small"><a href="game.html?gamePk=' +
         encodeURIComponent(e.gamePk) + '">Open Game →</a>' +
         ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
@@ -648,10 +736,7 @@
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    // Newest event first. `FeedLog.cmpEntries` orders by the stable official
-    // event time (eventTime) with an id tiebreaker, so rows never shuffle
-    // around as new polls land — the fix for "events jumping all over the feed".
-    var rows = allEntries().filter(matchesTab).sort(FeedLog.cmpEntries);
+    var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;

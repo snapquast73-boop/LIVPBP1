@@ -21,36 +21,6 @@
   var MAX_ROWS = 500;
   var SAVE_COALESCE_MS = 1000;
 
-  /**
-   * Deterministic feed ordering: newest event first.
-   *
-   * Primary key is `eventTime` (epoch ms, the moment the event happened per the
-   * official payload) so an in-progress review does not jump when it resolves and
-   * a later inning always sits above an earlier one. The `id` tiebreaker makes
-   * equal timestamps stable across re-renders and polls, which is what stops
-   * rows from shuffling around ("events jumping all over the feed").
-   */
-  function cmpEntries(a, b) {
-    var ta = (a && typeof a.eventTime === 'number') ? a.eventTime : null;
-    var tb = (b && typeof b.eventTime === 'number') ? b.eventTime : null;
-    if (ta != null && tb != null) {
-      if (tb !== ta) return tb - ta; // newest event first
-    } else {
-      // Legacy rows without an eventTime fall back to the ISO timestamp string
-      // (lexical order == chronological for Z-suffixed ISO, newest first).
-      var sa = String((a && a.timestamp) || '');
-      var sb = String((b && b.timestamp) || '');
-      if (sb > sa) return 1;  // b is newer → b first
-      if (sb < sa) return -1; // a is newer → a first
-    }
-    // Deterministic tiebreaker so equal timestamps never shuffle between renders.
-    var ia = (a && a.id) || '';
-    var ib = (b && b.id) || '';
-    if (ia < ib) return -1;
-    if (ia > ib) return 1;
-    return 0;
-  }
-
   function emptyLog(dateStr) {
     return {
       v: 1,
@@ -65,19 +35,48 @@
     };
   }
 
+  function parsedTime(value) {
+    if (typeof value !== 'string' || !value) return null;
+    var parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  // Only source-provided event time controls row position. Unknown event times
+  // sort last; observedAt is never substituted into the feed chronology.
+  function eventSortTime(row) {
+    if (!row || (row.timestampSource !== 'about.endTime' &&
+      row.timestampSource !== 'about.startTime')) return null;
+    return parsedTime(row.timestamp);
+  }
+
+  function observationTime(row) {
+    var observedAt = parsedTime(row && row.observedAt);
+    return observedAt === null ? parsedTime(row && row.timestamp) : observedAt;
+  }
+
+  function newestFirst(a, b) {
+    var timeA = eventSortTime(a);
+    var timeB = eventSortTime(b);
+    if (timeA !== timeB) return (timeB === null ? -Infinity : timeB) -
+      (timeA === null ? -Infinity : timeA);
+    // Deterministic ties prevent repaint order from depending on object-key order.
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
   function normalize(payload, dateStr) {
     if (!payload || typeof payload !== 'object') return emptyLog(dateStr);
     var entries = Array.isArray(payload.entries) ? payload.entries.filter(function (row) {
       return row && typeof row === 'object' && typeof row.id === 'string';
     }) : [];
-    var seen = {};
-    var deduped = [];
+    var byId = {};
     entries.forEach(function (row) {
-      if (seen[row.id]) return;
-      seen[row.id] = true;
-      deduped.push(row);
+      var previous = byId[row.id];
+      if (!previous || (observationTime(row) || 0) >= (observationTime(previous) || 0)) {
+        byId[row.id] = row;
+      }
     });
-    deduped.sort(cmpEntries);
+    var deduped = Object.keys(byId).map(function (id) { return byId[id]; });
+    deduped.sort(newestFirst);
     return {
       v: 1,
       date: dateStr,
@@ -133,18 +132,18 @@
     }
   }
 
-  /** Merge two envelopes idempotently (by entry id, newest timestamp wins). */
+  /** Merge by entry id; source event-time orders rows, observation-time picks updates. */
   function mergeLogs(a, b) {
     var base = normalize(a || {}, (a && a.date) || (b && b.date) || '');
     var incoming = normalize(b || {}, base.date);
     var byId = {};
     base.entries.concat(incoming.entries).forEach(function (row) {
       var prev = byId[row.id];
-      if (!prev || String(row.timestamp || '') >= String(prev.timestamp || '')) byId[row.id] = row;
+      if (!prev || (observationTime(row) || 0) >= (observationTime(prev) || 0)) byId[row.id] = row;
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(cmpEntries);
+    merged.entries.sort(newestFirst);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;
@@ -275,7 +274,6 @@
     normalize: normalize,
     subscribe: subscribe,
     probeServer: probeServer,
-    cmpEntries: cmpEntries,
     isServerAvailable: function () { return serverAvailable === true; },
     PREFIX: PREFIX,
     MAX_ROWS: MAX_ROWS,

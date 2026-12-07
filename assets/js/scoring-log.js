@@ -48,6 +48,19 @@
 
   /* --------------------------------------------------------------- baseline */
 
+  // Deterministic ordering: newest event first, with an id tiebreaker so equal
+  // timestamps never shuffle between renders (mirrors the alert feed's contract).
+  function cmpEntries(a, b) {
+    var sa = String((a && a.timestamp) || '');
+    var sb = String((b && b.timestamp) || '');
+    if (sb !== sa) return sb < sa ? 1 : -1;
+    var ia = (a && a.id) || '';
+    var ib = (b && b.id) || '';
+    if (ia < ib) return -1;
+    if (ia > ib) return 1;
+    return 0;
+  }
+
   function loadBaseline(dateStr) {
     try {
       var raw = localStorage.getItem(SNAP_PREFIX + dateStr);
@@ -336,7 +349,7 @@
   function renderLog() {
     var el = document.getElementById('scoring-list');
     if (!el) return;
-    var rows = allEntries().filter(isScoringRow).filter(matchesTab).sort(FeedLog.cmpEntries);
+    var rows = allEntries().filter(isScoringRow).filter(matchesTab).sort(cmpEntries);
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No official-scorer pending rulings or scoring ' +
         'changes captured for this date yet.</div>';

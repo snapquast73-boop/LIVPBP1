@@ -73,6 +73,16 @@ check('review parser finds play-level and event-level reviews exactly once', () 
   assert.equal(mgr.outcome, 'Under Review');
 });
 
+check('review time comes from the official play and an unobserved prior score stays blank', () => {
+  const trimmed = JSON.parse(JSON.stringify(feed));
+  trimmed.liveData.plays.allPlays = [trimmed.liveData.plays.allPlays[1]];
+  const manager = Reviews.extractGameReviews(trimmed).find((item) => item.category === 'challenge');
+  assert.equal(manager.timestamp, trimmed.liveData.plays.allPlays[0].about.endTime);
+  assert.equal(manager.timestampSource, 'about.endTime');
+  assert.equal(typeof manager.observedAt, 'string');
+  same(manager.scoreBefore, { away: null, home: null });
+});
+
 check('runs-at-risk uses only scoring movements tied to the reviewed event', () => {
   const mgr = Reviews.extractGameReviews(feed).find((i) => i.category === 'challenge');
   assert.equal(mgr.runsAtRisk, 1);
@@ -160,6 +170,9 @@ check('scoring changes need an observable reclassification', () => {
   assert.equal(diff.changes.length, 1, 'hit -> error should be one scoring change');
   assert.equal(diff.changes[0].from.eventType, 'double');
   assert.equal(diff.changes[0].to.eventType, 'error');
+  assert.equal(diff.changes[0].timestamp, snap2.plays['1'].timestamp);
+  assert.equal(diff.changes[0].timestampSource, snap2.plays['1'].timestampSource);
+  assert.equal(typeof diff.changes[0].observedAt, 'string');
   assert.equal(diff.irregularities.length, 0);
 
   const softEdit = JSON.parse(JSON.stringify(feed));

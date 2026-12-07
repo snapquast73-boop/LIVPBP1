@@ -209,7 +209,14 @@ await run('game page Challenges & Reviews tab shows tracker and counters', async
   });
   const doc = page.win.document;
   const reviews = doc.getElementById('reviews-wrap').textContent;
-  assert.match(reviews, /Before review/);
+  assert.doesNotMatch(reviews, /Before review/,
+    'do not present a pre-review score as if it was observed live');
+  assert.match(reviews, /Event time/);
+  const reviewCards = [...doc.querySelectorAll('#reviews-wrap .feed-card')];
+  const firstPlayReview = reviewCards.find((card) => /ABS Challenge/.test(card.textContent));
+  assert.ok(firstPlayReview, 'first-play ABS review card is present');
+  assert.doesNotMatch(firstPlayReview.textContent, /Before review/,
+    'unknown before-review score must be omitted rather than shown as a placeholder or inferred zero');
   assert.match(reviews, /Possible after/);
   assert.match(reviews, /Actual after/);
   assert.match(reviews, /ABS challenge left now/);
@@ -227,12 +234,18 @@ await run('replay feed renders rows, stats, active strip and risk banner', async
   assert.match(stats, /Reviews & Challenges/);
   assert.match(stats, /ABS Challenges/);
   assert.match(stats, /Scoring Changes/);
+  assert.match(doc.getElementById('scoring-log-heading').textContent, /Official Scoring Log/);
   assert.match(doc.getElementById('active-strip').textContent, /Under review now/);
   assert.match(doc.getElementById('banner').textContent, /Runs at risk/);
   const feedText = doc.getElementById('feed-list').textContent;
   assert.match(feedText, /COL @ LAA/);
-  assert.match(feedText, /Before review/);
+  assert.match(feedText, /Event time/);
+  assert.doesNotMatch(feedText, /Before review/);
   assert.match(feedText, /Challenges left/);
+  assert.equal(doc.querySelector('#feed-tabs [data-tab="official_scoring"]'), null,
+    'official-scoring rows are not mixed into the replay-alert filters');
+  assert.match(doc.getElementById('scoring-log-list').textContent, /No official scoring records/,
+    'the separate log renders its own empty state');
   const storedKey = 'livpbp_feed_log_2026-06-01';
   const storedRaw = page.win.localStorage.getItem(storedKey);
   assert.ok(storedRaw, 'feed log must be persisted to localStorage');

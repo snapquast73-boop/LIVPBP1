@@ -538,14 +538,11 @@
   }
 
   function scoreTracker(entry) {
-    var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc((before.away === null ? '—' : before.away) + '–' +
-          (before.home === null ? '—' : before.home)) + '</span></div>',
-    ];
+    // The current snapshot cannot prove that the pre-review score was observed
+    // before the ruling; omit it rather than imply a live-captured baseline.
+    var rows = [];
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -553,12 +550,25 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
         'score impact pending</span></div>');
     }
-    if (actual && (actual.away !== null || actual.home !== null)) {
+    if (typeof actual.away === 'number' || typeof actual.home === 'number') {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
-        UI.esc((actual.away === null ? '—' : actual.away) + '–' +
-          (actual.home === null ? '—' : actual.home)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
+        UI.esc((typeof actual.away === 'number' ? actual.away : '—') + '–' +
+          (typeof actual.home === 'number' ? actual.home : '—')) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
+  }
+
+  function reviewTimeHtml(entry) {
+    if (!entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<div class="muted small event-time">Event time · <time datetime="' +
+      UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time></div>';
   }
 
   function reviewCard(entry) {
@@ -574,6 +584,7 @@
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
+    if (typeof entry.outsAfter === 'number') challengeBits.push(entry.outsAfter + ' out(s) after event');
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
@@ -584,6 +595,7 @@
           UI.esc(entry.outcome) + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
+      reviewTimeHtml(entry) +
       (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
       (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +
@@ -596,7 +608,15 @@
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
     var items = lastReviews.slice().sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
+      var aHasEventTime = a.timestampSource === 'about.endTime' || a.timestampSource === 'about.startTime';
+      var bHasEventTime = b.timestampSource === 'about.endTime' || b.timestampSource === 'about.startTime';
+      var at = aHasEventTime ? Date.parse(a.timestamp || '') : NaN;
+      var bt = bHasEventTime ? Date.parse(b.timestamp || '') : NaN;
+      var aValid = Number.isFinite(at);
+      var bValid = Number.isFinite(bt);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      if (aValid && at !== bt) return bt - at;
+      return String(a.id || '').localeCompare(String(b.id || ''));
     });
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
