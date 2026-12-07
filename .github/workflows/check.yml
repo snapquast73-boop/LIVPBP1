@@ -45,6 +45,10 @@ jobs:
         # eventTypes and compares each page's rendered DOM with them. No expected
         # value in that file is hand-typed.
         run: npm run -s test:pages
+        env:
+          # Print every check outcome and the page/console error text, so a
+          # failure names the assertion that broke instead of only the exit code.
+          E2E_DIAG: '1'
 
       - name: Report the official endpoints compared against
         if: always()
