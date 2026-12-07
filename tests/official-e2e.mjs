@@ -612,6 +612,14 @@ check('every feed row links to its game and to the official MLB payload', () => 
   const tabs = all(feedPage.doc, '#feed-tabs button');
   tabs[0].click();
   const rows = feedCards();
+  if (!rows.length) {
+    const debug = (() => {
+      try { return JSON.stringify(feedPage.window.ReplayFeed._debug()); } catch (e) { return String(e); }
+    })();
+    console.log(`::error title=feed state::${debug.slice(0, 500)}`);
+    console.log(`::error title=feed tabs::${tabs.map((t) => flat(t)).join(', ').slice(0, 200)}`);
+    console.log(`::error title=feed errors::${JSON.stringify(feedPage.consoleErrors).slice(0, 300)}`);
+  }
   assert.ok(rows.length, 'the All tab rendered no rows');
   for (const row of rows) {
     const links = all(row, 'a').map((a) => a.getAttribute('href'));

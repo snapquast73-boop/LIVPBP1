@@ -849,6 +849,17 @@
   }
 
   global.ReplayFeed = {
+    // Diagnostics hook used by tests/verifiers when a render assertion fails.
+    _debug: function () {
+      return {
+        tab: currentTab,
+        categories: (log.entries || []).map(function (e) { return e.category; }),
+        irregularities: Object.keys(log.irregularities || {}),
+        rendered: document.querySelectorAll('#feed-list .feed-card').length,
+        lastSignature: lastFeedSignature,
+        scanHealth: scanHealth,
+      };
+    },
     prevDay: prevDay,
     nextDay: nextDay,
     today: today,
