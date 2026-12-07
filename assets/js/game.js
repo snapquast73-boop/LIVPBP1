@@ -541,10 +541,13 @@
     var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
+    // Official payload values only. A before-score that was never observed is
+    // shown as "not observed", never as a 0–0 that was made up.
     var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc((before.away === null ? '—' : before.away) + '–' +
-          (before.home === null ? '—' : before.home)) + '</span></div>',
+      '<div class="tracker-row"><span class="stat-lbl">Before review</span>' +
+        (Reviews.hasScore(before)
+          ? '<span>' + UI.esc(before.away + '–' + before.home) + '</span>'
+          : '<span class="muted">not observed</span>') + '</div>',
     ];
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
@@ -553,10 +556,10 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
         'score impact pending</span></div>');
     }
-    if (actual && (actual.away !== null || actual.home !== null)) {
+    if (Reviews.hasScore(actual)) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
-        UI.esc((actual.away === null ? '—' : actual.away) + '–' +
-          (actual.home === null ? '—' : actual.home)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
+        UI.esc(actual.away + '–' + actual.home) +
+        ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
     return '<div class="tracker">' + rows.join('') + '</div>';
   }
@@ -574,10 +577,17 @@
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
+    var when = FeedOrder.eventTime(entry);
+    var whenHtml = when.iso
+      ? '<span class="when" title="Official MLB payload time of this play (' +
+        UI.esc(when.iso) + ')">🕒 ' + UI.esc(FeedOrder.clockText(when.iso)) + ' · ' +
+        UI.esc(FeedOrder.agoText(when.iso)) + '</span>'
+      : '';
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
-          '<span class="muted">· ' + UI.esc(UI.inningLabel(entry.inning, entry.halfInning)) + '</span></div>' +
+          '<span class="muted">· ' + UI.esc(UI.inningLabel(entry.inning, entry.halfInning)) + '</span>' +
+          whenHtml + '</div>' +
         '<div>' + (entry.runsAtRisk
           ? '<span class="pill pill-risk">⚠️ ' + entry.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (entry.inProgress ? 'pill-review' : 'pill-final') + '">' +
@@ -595,9 +605,8 @@
   function renderReviews(feed) {
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
-    var items = lastReviews.slice().sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    // Newest event first, by the payload's own play clock (feed-order.js).
+    var items = FeedOrder.sortRows(lastReviews);
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
       return;

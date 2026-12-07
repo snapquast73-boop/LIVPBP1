@@ -47,9 +47,9 @@
       seen[row.id] = true;
       deduped.push(row);
     });
-    deduped.sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    // One ordering rule for the log, the Replay Feed and the game page:
+    // newest *event* first (assets/js/feed-order.js), never "newest write".
+    deduped = global.FeedOrder ? FeedOrder.sortRows(deduped) : deduped;
     return {
       v: 1,
       date: dateStr,
@@ -111,14 +111,11 @@
     var incoming = normalize(b || {}, base.date);
     var byId = {};
     base.entries.concat(incoming.entries).forEach(function (row) {
-      var prev = byId[row.id];
-      if (!prev || String(row.timestamp || '') >= String(prev.timestamp || '')) byId[row.id] = row;
+      byId[row.id] = global.FeedOrder ? FeedOrder.mergeRow(byId[row.id], row) : (byId[row.id] || row);
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(function (x, y) {
-      return String(y.timestamp || '').localeCompare(String(x.timestamp || ''));
-    });
+    if (global.FeedOrder) merged.entries = FeedOrder.sortRows(merged.entries);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;

@@ -3,12 +3,24 @@
  *
  * One scan:
  *   1. GET /api/v1/schedule  (hydrate=team,review)   → slate + manager counters
- *   2. for every game that is not Preview:
+ *   2. for every game that can still produce events:
  *        GET /api/v1.1/game/{gamePk}/feed/live?fields=…
  *      (the `fields` projection keeps the per-game payload small while still
  *       carrying reviewDetails, absChallenges and the play list)
  *   3. parse reviews + pending rulings, diff play snapshots for scoring changes
- *   4. merge into the persistent feed log and re-render
+ *   4. merge into the persistent feed log, mirror the official-scoring rows
+ *      into their own log (assets/js/feed-log-scoring.js) and re-render
+ *
+ * Ordering: every row is stamped with the *event's* time from the payload
+ * (`about.startTime` / `about.endTime`) and the list is sorted by
+ * assets/js/feed-order.js — newest event at the top. A row is never re-ordered
+ * because a poll happened to observe it later, which is what used to make the
+ * list jump around.
+ *
+ * Latency: live games are scanned every 4 s (the game page polls one feed at
+ * 3 s), the slate is fetched in small staggered batches, the feed is read
+ * straight from the MLB StatsAPI with cache-busting, and the poll resumes
+ * immediately when the tab becomes visible again.
  *
  * Everything shown is read from the official payload. Anything the payload does
  * not support is marked "not observed" / "pending" or surfaced as an
@@ -17,9 +29,13 @@
 (function (global) {
   'use strict';
 
-  var LIVE_SCAN_MS = 20000;
-  var IDLE_SCAN_MS = 60000;
-  var SOUND_COOLDOWN_MS = 2500;
+  // Alert path: scan as fast as is polite. 4 s while any game is Live; a Final
+  // game keeps being re-scanned every 2 min so a post-game official scoring
+  // change is still caught; 30 s when the whole slate is idle.
+  var LIVE_SCAN_MS = 4000;
+  var IDLE_SCAN_MS = 30000;
+  var FINAL_SCAN_MS = 120000;
+  var MAX_IN_FLIGHT = 4;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
   // returns `"reviewDetails": {}` — the object arrives empty and every row collapses
@@ -55,12 +71,13 @@
   var countdown = 0;
   var scanning = false;
   var latestScan = 0;
-  var soundOn = localStorage.getItem('livpbp_sound') === '1';
+  var soundOn = false; // mirrors AlertSound; see bindControls()
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
-  var lastChimeAt = 0;
   var seenIds = {};
-  var audioCtx = null;
+  var firstSeenIds = {};
   var registryReady = Promise.resolve();
+  var feedScannedAt = {};   // gamePk -> ms of the last successful feed fetch
+  var lastAlert = { at: 0, count: 0, label: '' };
 
   function init() {
     var params = new URLSearchParams(window.location.search);
@@ -78,6 +95,7 @@
       if (FeedLog.isServerAvailable()) attachStream();
     });
     rebuildSeen();
+    soundOn = AlertSound.isEnabled();
     syncDateUI();
     bindControls();
     renderAll();
@@ -105,7 +123,11 @@
 
   function rebuildSeen() {
     seenIds = {};
-    (log.entries || []).forEach(function (row) { seenIds[row.id] = true; });
+    firstSeenIds = {};
+    (log.entries || []).forEach(function (row) {
+      seenIds[row.id] = true;
+      if (row.firstSeen) firstSeenIds[row.id] = row.firstSeen;
+    });
   }
 
   function syncDateUI() {
@@ -150,20 +172,34 @@
     var notifyBtn = document.getElementById('notify-toggle-btn');
     var refreshBtn = document.getElementById('refresh-btn');
 
+    var testBtn = document.getElementById('sound-test-btn');
+
     function paintButtons() {
+      soundOn = AlertSound.isEnabled();
       if (soundBtn) soundBtn.textContent = soundOn ? '🔊 Sound On' : '🔇 Sound Off';
       if (notifyBtn) notifyBtn.textContent = notifyOn ? '🔴 Run Alerts On' : '⚪ Run Alerts Off';
       if (soundBtn) soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
       if (notifyBtn) notifyBtn.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
+      if (testBtn) testBtn.disabled = false;
     }
     paintButtons();
+    AlertSound.onChange(paintButtons);
 
     if (soundBtn) {
       soundBtn.addEventListener('click', function () {
-        soundOn = !soundOn;
-        localStorage.setItem('livpbp_sound', soundOn ? '1' : '0');
-        if (soundOn) chime(); // user gesture: also unlocks the audio context
+        // The click is both the audio unlock and the preview: enabling sound
+        // plays the same 3 s raindrop every alert uses, so "is it working?" is
+        // answered immediately.
+        AlertSound.toggle();
         paintButtons();
+      });
+    }
+    if (testBtn) {
+      testBtn.addEventListener('click', function () {
+        var played = AlertSound.play({ preview: true });
+        setStatus(played
+          ? 'Alert sound test — the same 3 s raindrop plays for each new feed event.'
+          : 'This browser blocked audio; click anywhere on the page, then test again.');
       });
     }
     if (notifyBtn) {
@@ -182,52 +218,9 @@
 
   /* ---------------------------------------------------------------- sound */
 
-  /**
-   * A gentle synthesized raindrop chime: three soft sine drops blooming into a
-   * warm two-note chime with a short echo. Pure WebAudio, no asset, ~1.2 s.
-   */
+  /** One 3 s raindrop per new feed row (assets/js/alert-sound.js). */
   function chime() {
-    if (!soundOn) return;
-    var now = Date.now();
-    if (now - lastChimeAt < SOUND_COOLDOWN_MS) return;
-    lastChimeAt = now;
-    try {
-      var Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      if (!audioCtx) audioCtx = new Ctx();
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      var ctx = audioCtx;
-      var start = ctx.currentTime;
-      var drops = [0, 0.06, 0.12];
-      drops.forEach(function (offset, i) {
-        var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(880 + i * 120, start + offset);
-        osc.frequency.exponentialRampToValueAtTime(560 + i * 60, start + offset + 0.18);
-        gain.gain.setValueAtTime(0.0001, start + offset);
-        gain.gain.exponentialRampToValueAtTime(0.09, start + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.35);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(start + offset);
-        osc.stop(start + offset + 0.4);
-      });
-      [659.25, 987.77].forEach(function (freq, i) {
-        var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        var at = start + 0.28 + i * 0.18;
-        gain.gain.setValueAtTime(0.0001, at);
-        gain.gain.exponentialRampToValueAtTime(0.12, at + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.75);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(at);
-        osc.stop(at + 0.8);
-      });
-    } catch (err) {
-      console.warn('ReplayFeed: chime unavailable', err);
-    }
+    return AlertSound.play();
   }
 
   function notify(title, body) {
@@ -240,6 +233,61 @@
     }
   }
 
+  /* -------------------------------------------------------------- latency */
+
+  /**
+   * The slate itself changes state rarely (Preview → Live → Final). Re-request
+   * it only when the previous answer is older than this window; between those
+   * requests the loop goes straight to the game feeds, which is where the alert
+   * latency actually lives.
+   */
+  var SCHEDULE_TTL_MS = 12000;
+  var lastSchedule = { at: 0, date: '', games: [] };
+
+  function slateIsFresh() {
+    return lastSchedule.date === currentDate &&
+      (Date.now() - lastSchedule.at) < SCHEDULE_TTL_MS &&
+      lastSchedule.games.length > 0;
+  }
+
+  /** Round-trip times of recent feed reads, shown in the status line. */
+  var feedLatency = [];
+
+  /**
+   * Fetch a list of game feeds with a small concurrency window, so a 15-game
+   * slate does not fire 15 simultaneous requests (which the API may throttle)
+   * but also does not serialise them into one slow round trip every game.
+   * Each promise resolves to the payload or null; order matches `gamePks`.
+   */
+  function fetchFeeds(gamePks) {
+    var results = new Array(gamePks.length);
+    var next = 0;
+    function worker() {
+      if (next >= gamePks.length) return Promise.resolve();
+      var i = next;
+      next += 1;
+      var gamePk = gamePks[i];
+      var startedAt = Date.now();
+      return MLBAPI.getGameLive(gamePk, { fields: FEED_FIELDS, retries: 0, timeout: 8000 })
+        .then(function (feed) {
+          results[i] = feed;
+          feedScannedAt[String(gamePk)] = Date.now();
+          feedLatency.push({ at: Date.now(), ms: Date.now() - startedAt });
+          if (feedLatency.length > 40) feedLatency.shift();
+        })
+        .catch(function (err) {
+          results[i] = null;
+          if (MLBAPI.quietRemainingMs() <= 0) {
+            console.warn('ReplayFeed: feed ' + gamePk + ' unavailable', err.message);
+          }
+        })
+        .then(worker);
+    }
+    var workers = [];
+    for (var w = 0; w < Math.min(MAX_IN_FLIGHT, gamePks.length); w += 1) workers.push(worker());
+    return Promise.all(workers).then(function () { return results; });
+  }
+
   /* ------------------------------------------------------------------ scan */
 
   function scheduleNextScan(games) {
@@ -248,7 +296,12 @@
     var live = (games || []).some(function (g) {
       return g.status && g.status.abstractGameState === 'Live';
     });
-    var delay = live ? LIVE_SCAN_MS : IDLE_SCAN_MS;
+    var finished = (games || []).some(function (g) {
+      return g.status && g.status.abstractGameState === 'Final';
+    });
+    // A finished game is still re-read: MLB edits official scoring after the
+    // final out, and that is exactly the change the scoring log must capture.
+    var delay = live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS);
     countdown = Math.round(delay / 1000);
     paintCountdown();
     ticker = setInterval(function () {
@@ -270,21 +323,29 @@
     var dateAtScan = currentDate;
     setStatus('Scanning games for reviews & challenges…');
 
-    registryReady.then(function () {
-      return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
-    })
-      .then(function (sched) {
+    var slate;
+    if (slateIsFresh()) {
+      slate = Promise.resolve(lastSchedule.games);
+    } else {
+      slate = registryReady.then(function () {
+        return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
+      }).then(function (sched) {
         var dates = sched.dates || [];
         var games = dates.length ? (dates[0].games || []) : [];
+        lastSchedule = { at: Date.now(), date: currentDate, games: games };
+        return games;
+      });
+    }
+
+    slate
+      .then(function (games) {
         var scannable = games.filter(function (g) {
           return g.status && g.status.abstractGameState !== 'Preview';
         });
-        return Promise.all(scannable.map(function (g) {
-          return MLBAPI.getGameLive(g.gamePk, { fields: FEED_FIELDS })
-            .catch(function () { return null; });
-        })).then(function (feeds) {
-          return { games: games, scannable: scannable, feeds: feeds };
-        });
+        return fetchFeeds(scannable.map(function (g) { return g.gamePk; }))
+          .then(function (feeds) {
+            return { games: games, scannable: scannable, feeds: feeds };
+          });
       })
       .then(function (result) {
         if (request !== latestScan || dateAtScan !== currentDate) return;
@@ -303,7 +364,9 @@
         });
         renderAll();
         setStatus('Error scanning schedule: ' + err.message);
-        scheduleNextScan([]);
+        // Retry quickly: a single failed schedule request should not cost the
+        // feed a full idle interval of missed events.
+        scheduleNextScan([{ status: { abstractGameState: 'Live' } }]);
       })
       .then(function () { scanning = false; });
   }
@@ -313,6 +376,8 @@
     var irregularities = [];
     var snapshotNext = {};
     var ripples = [];
+    var observedAt = new Date().toISOString();
+    var observedMs = Date.parse(observedAt);
 
     // A feed that could not be fetched is *not* evidence that the game had no
     // reviews, so the totals below cannot be presented as complete.
@@ -331,7 +396,7 @@
       var snap = Reviews.snapshotPlays(feed);
       var prev = (log.snapshots && log.snapshots[gamePk]) || null;
       if (prev) {
-        var diff = Reviews.diffSnapshots(prev, snap);
+        var diff = Reviews.diffSnapshots(prev, snap, observedAt);
         collected = collected.concat(diff.changes);
         irregularities = irregularities.concat(diff.irregularities);
       }
@@ -345,6 +410,8 @@
           row.gamePk = Number(gamePk);
           row.awayAbbr = snap.awayAbbr;
           row.homeAbbr = snap.homeAbbr;
+          row.timestampBasis = 'reported';
+          row.timestamp = observedAt;
           irregularities.push(row);
         });
       }
@@ -356,25 +423,38 @@
       });
     });
 
-    // New rows trigger the sound / notification, once per row.
+    // A row is "fresh" the first time this browser observes it. The instant is
+    // recorded as `firstSeen` (diagnostics only) and never used for ordering;
+    // the row keeps the event's own payload time.
     var fresh = collected.filter(function (row) {
       return row && row.id && !seenIds[row.id];
     });
-    fresh.forEach(function (row) { seenIds[row.id] = true; });
+    fresh.forEach(function (row) {
+      seenIds[row.id] = true;
+      if (!row.firstSeen) row.firstSeen = observedMs;
+      firstSeenIds[row.id] = row.firstSeen;
+    });
 
+    // Alert on every new row that appears in the feed, except the data-quality
+    // "Flagged" notes, which are diagnostics rather than events.
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'abs' && row.category !== 'scoring_change' &&
-        row.category !== 'irregularity';
+      return row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
-    if (alertable.length || riskNow.length) {
+    if (alertable.length) {
       chime();
+      lastAlert = { at: Date.now(), count: alertable.length, label: alertSummary(alertable) };
       if (riskNow.length) {
         notify('Runs at risk', riskNow.map(function (r) {
           return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
         }).join('\n'));
       }
     }
+
+    // The official-scoring record lives in its own log, written on every scan
+    // so a pending ruling that later resolves is updated in place and a
+    // scoring change is kept even if the alert feed is filtered or cleared.
+    writeScoringLog(collected);
 
     var merged = FeedLog.mergeLogs(log, {
       v: 1,
@@ -402,9 +482,56 @@
     });
 
     renderAll();
+    var fastest = fastestFeedMs();
     setStatus('Updated ' + new Date().toLocaleTimeString() + ' · Scanned ' +
       scanned + '/' + result.scannable.length + ' game(s)' +
+      (Number.isFinite(fastest) ? ' · newest feed response ' + fastest + ' ms' : '') +
       (MBLAPI_QUIET_TAIL()));
+  }
+
+  /** Short human summary of what just triggered the alert. */
+  function alertSummary(rows) {
+    var byCategory = {};
+    rows.forEach(function (row) {
+      var key = row.category === 'scoring_change' ? 'scoring change'
+        : row.category === 'os_pending' ? 'official scorer pending'
+          : row.category === 'abs' ? 'ABS challenge'
+            : row.category === 'boundary' ? 'boundary call'
+              : 'review';
+      byCategory[key] = (byCategory[key] || 0) + 1;
+    });
+    return Object.keys(byCategory).map(function (k) {
+      return byCategory[k] + ' ' + k + (byCategory[k] === 1 ? '' : 's');
+    }).join(' · ');
+  }
+
+  /** ms between a feed's request start and its response, for the live games. */
+  function fastestFeedMs() {
+    var recent = feedLatency.filter(function (t) { return Date.now() - t.at < 60000; });
+    if (!recent.length) return NaN;
+    return Math.min.apply(null, recent.map(function (t) { return t.ms; }));
+  }
+
+  /**
+   * Mirror official-scoring rows (pending rulings + scoring changes) into the
+   * separate persistent scoring log. Never throws into the alert path: a
+   * storage quota error must not stop the feed from rendering.
+   */
+  function writeScoringLog(rows) {
+    try {
+      var scoringRows = rows.filter(function (row) {
+        return row && row.category === 'scoring_change';
+      });
+      if (!scoringRows.length) return;
+      ScoringLog.record(currentDate, scoringRows);
+      var badge = document.getElementById('scoring-log-count');
+      if (badge) {
+        var stored = ScoringLog.readLocal(currentDate);
+        badge.textContent = stored && stored.rows ? String(stored.rows.length) : '';
+      }
+    } catch (err) {
+      console.warn('ReplayFeed: scoring log write failed', err);
+    }
   }
 
   /* --------------------------------------------------------------- render */
@@ -456,6 +583,14 @@
         UI.esc(scanHealth.reason.replace(/^(Latest update failed: |Totals incomplete: )/, '')) +
         '</div>'
       : '';
+    if (lastAlert.at) {
+      // Deliberately not `.scan-health`: that class means "totals are stale or
+      // incomplete", and the alert line says nothing about data health.
+      notice += '<div class="alert-health">🔔 Last alert ' +
+        UI.esc(FeedOrder.agoText(new Date(lastAlert.at).toISOString())) +
+        ' — ' + UI.esc(lastAlert.label) +
+        (AlertSound.isEnabled() ? '' : ' · sound is off') + '</div>';
+    }
     el.innerHTML = notice + boxes.map(function (b) {
       return '<div class="stat-box"><div class="stat-val">' + b[1] + '</div>' +
         '<div class="stat-lbl">' + UI.esc(b[0]) + '</div></div>';
@@ -493,7 +628,7 @@
   function renderActiveStrip() {
     var el = document.getElementById('active-strip');
     if (!el) return;
-    var active = allEntries().filter(function (e) { return e.inProgress; });
+    var active = FeedOrder.sortRows(allEntries().filter(function (e) { return e.inProgress; }));
     if (!active.length) {
       el.innerHTML = '';
       return;
@@ -504,6 +639,8 @@
         return '<div class="active-row">' +
           '<strong>' + UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr) + '</strong> · ' +
           UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' + UI.esc(e.label) +
+          (FeedOrder.eventTime(e).iso
+            ? ' · 🕒 ' + UI.esc(FeedOrder.clockText(FeedOrder.eventTime(e).iso)) : '') +
           (e.countersSummary ? ' <span class="muted">(' + UI.esc(e.countersSummary) + ')</span>' : '') +
           ' · <a href="game.html?gamePk=' + encodeURIComponent(e.gamePk) + '">Open game →</a>' +
           (e.gamePk ? ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
@@ -515,9 +652,9 @@
   function renderBanner() {
     var el = document.getElementById('banner');
     if (!el) return;
-    var atRisk = allEntries().filter(function (e) {
+    var atRisk = FeedOrder.sortRows(allEntries().filter(function (e) {
       return e.inProgress && e.runsAtRisk > 0;
-    });
+    }));
     if (!atRisk.length) {
       el.innerHTML = '';
       return;
@@ -551,13 +688,21 @@
     return e.category === currentTab;
   }
 
+  /**
+   * The tracker shows official values only.
+   *
+   * No payload fields, codes, ids or review internals are printed here ("code
+   * MC", "challengeTeamId 140", "inProgress false" were noise, not information),
+   * and the explanation of a missing before-score is never a tracker row — the
+   * row simply reads "not observed" and any longer note stays out of the card.
+   */
   function trackerHtml(e) {
     if (e.category === 'scoring_change') {
       return '<div class="tracker">' +
         '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
-          UI.esc(e.from && e.from.event) + '</span></div>' +
+          UI.esc((e.from && e.from.event) || '—') + '</span></div>' +
         '<div class="tracker-row"><span class="stat-lbl">Final ruling</span><span>' +
-          UI.esc(e.to && e.to.event) + '</span></div>' +
+          UI.esc((e.to && e.to.event) || '—') + '</span></div>' +
         '<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
           UI.esc(fmtScore(e.scoreActual)) + '</span></div>' +
         '</div>';
@@ -565,8 +710,14 @@
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
-    var rows = ['<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-      UI.esc(fmtScore(e.scoreBefore)) + '</span></div>'];
+    var rows = [];
+    if (Reviews.hasScore(e.scoreBefore)) {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
+        UI.esc(fmtScore(e.scoreBefore)) + '</span></div>');
+    } else {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span>' +
+        '<span class="muted">not observed</span></div>');
+    }
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -574,11 +725,27 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span>' +
         '<span class="muted">score impact pending</span></div>');
     }
-    if (e.scoreActual && (e.scoreActual.away !== null || e.scoreActual.home !== null)) {
+    if (Reviews.hasScore(e.scoreActual)) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
         UI.esc(fmtScore(e.scoreActual)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
     return '<div class="tracker">' + rows.join('') + '</div>';
+  }
+
+  /**
+   * "When" line: the event's own payload time, to the second, with how long
+   * ago it happened. It is the event time, not the time this page fetched it.
+   */
+  function whenHtml(e) {
+    var t = FeedOrder.eventTime(e);
+    if (!t.iso) return '';
+    var label = FeedOrder.clockText(t.iso) + ' · ' + FeedOrder.agoText(t.iso);
+    var prefix = t.basis === 'official' ? '' : 'reported ';
+    return '<span class="when' + (t.basis === 'official' ? '' : ' when-soft') + '" title="' +
+      UI.esc(t.basis === 'official'
+        ? 'Official MLB payload time of this play (' + t.iso + ')'
+        : 'Instant the feed learned of this change; the payload carries no separate event time') +
+      '">🕒 ' + UI.esc(prefix + label) + '</span>';
   }
 
   function entryHtml(e) {
@@ -586,7 +753,6 @@
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    if (e.reviewType) bits.push('code ' + e.reviewType);
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
@@ -598,7 +764,7 @@
           ? UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr)
           : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
           '<span class="muted"> · ' + UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' +
-          UI.esc(e.label || '') + '</span></div>' +
+          UI.esc(e.label || '') + '</span>' + whenHtml(e) + '</div>' +
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
@@ -609,7 +775,6 @@
       trackerHtml(e) +
       (e.counterLine ? '<div class="counter-line">' + UI.esc(e.counterLine) + '</div>' : '') +
       (e.countersSummary ? '<div class="muted small">' + UI.esc(e.countersSummary) + '</div>' : '') +
-      (e.note ? '<div class="muted small">' + UI.esc(e.note) + '</div>' : '') +
       (e.gamePk ? '<div class="muted small"><a href="game.html?gamePk=' +
         encodeURIComponent(e.gamePk) + '">Open Game →</a>' +
         ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
@@ -620,20 +785,34 @@
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    var rows = allEntries().filter(matchesTab).sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    // One ordering rule, newest event first (assets/js/feed-order.js).
+    var rows = FeedOrder.sortRows(allEntries().filter(matchesTab));
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;
     }
+    var signature = rows.map(function (r) {
+      return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' + (r.runsAtRisk || 0);
+    }).join(';');
+    if (signature === lastFeedSignature) return; // nothing moved: leave the DOM (and the scroll) alone
+    lastFeedSignature = signature;
+    // Rows are inserted, never re-sorted in place, so an open card stays put
+    // unless its own event changed. When the reader is still near the top of
+    // the list a new row must not push the page down, so the scroll offset is
+    // restored; further down the page the reader's position is left alone.
+    var nearTop = window.pageYOffset < 240;
+    var scrollY = window.pageYOffset;
     el.innerHTML = rows.map(entryHtml).join('');
+    if (nearTop && window.pageYOffset !== scrollY) window.scrollTo(0, scrollY);
   }
+
+  var lastFeedSignature = '';
 
   /* ------------------------------------------------------------ date nav */
 
   function goToDate(next) {
     currentDate = next;
+    lastSchedule = { at: 0, date: '', games: [] };
     log = FeedLog.loadDate(currentDate, function (merged) {
       log = merged;
       rebuildSeen();

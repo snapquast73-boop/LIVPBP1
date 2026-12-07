@@ -151,6 +151,35 @@ for (const card of feedCards) {
   );
 }
 
+// ------------------------------------------- event times: payload, newest first
+// Every row must carry the *event's* time from the official payload, and the
+// list must be ordered newest event first. The timestamp shown is generated
+// from the payload's `about.startTime` / `about.endTime`; the row's `title`
+// carries that ISO instant so the order can be checked without re-deriving it
+// from a locale-formatted clock.
+const rowTimes = feedCards.map((card, i) => {
+  const when = card.querySelector('.when');
+  assert.ok(when, `feed row ${i} carries no event-time label`);
+  const iso = (when.getAttribute('title') || '').match(/(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/);
+  assert.ok(iso, `feed row ${i} event-time label has no ISO instant: "${when.getAttribute('title')}"`);
+  assert.match(when.textContent, /\d{1,2}:\d{2}:\d{2}/, `feed row ${i} must show the event time to the second`);
+  return { ms: Date.parse(iso[1]), text: when.textContent.trim() };
+});
+for (let i = 1; i < rowTimes.length; i += 1) {
+  assert.ok(
+    rowTimes[i - 1].ms >= rowTimes[i].ms,
+    `feed rows are out of event-time order at row ${i}: "${rowTimes[i - 1].text}" then "${rowTimes[i].text}"`
+  );
+}
+console.log(`Verified event-time order across ${rowTimes.length} Replay Feed row(s), newest first`);
+
+// Payload internals are not user-facing text on a card.
+const feedText = doc.getElementById('feed-list')?.textContent ?? '';
+for (const forbidden of [/Official payload/i, /challengeTeamId/i, /inProgress/i,
+  /Before-review score was not observed/i, /\bcode M[A-Z]\b/]) {
+  assert.doesNotMatch(feedText, forbidden, `Replay Feed card leaks payload internals: ${forbidden}`);
+}
+
 // ------------------------------------------------------- counters: exact match
 // Every rendered counter string must be reproducible from an official field, and
 // must belong to one of the two teams in that row's game.

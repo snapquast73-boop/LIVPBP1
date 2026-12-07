@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Official Scoring Log · MLB Live PBP</title>
+  <meta name="description" content="Official-scorer pending rulings and official scoring changes, captured live from the MLB StatsAPI and kept in a separate persistent log so the alert feed is never affected.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='46' fill='%23fff' stroke='%23e03131' stroke-width='6'/%3E%3Cpath d='M50 4 A46 46 0 0 1 96 50 M50 96 A46 96 0 0 1 4 50 M4 50 A46 46 0 0 1 50 4 M96 50 A46 46 0 0 1 50 96' stroke='%23e03131' stroke-width='2.5' fill='none'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://statsapi.mlb.com" crossorigin>
+  <link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body class="page-scoring">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-ball">⚾</span>
+      <span>MLB Live PBP</span>
+      <span class="brand-sub">official scoring log</span>
+    </div>
+    <a class="btn btn-ghost" href="index.html">← Scoreboard</a>
+    <a class="btn btn-feed" href="reviews.html">🚨 Replay Feed</a>
+    <div class="date-nav">
+      <button class="btn btn-ghost" onclick="ScoringPage.prevDay()" title="Previous day">←</button>
+      <input type="date" id="date-picker" onchange="ScoringPage.pickDate()" aria-label="Game date">
+      <button class="btn btn-ghost" onclick="ScoringPage.nextDay()" title="Next day">→</button>
+      <button class="btn" onclick="ScoringPage.today()">Today</button>
+    </div>
+    <div id="date-label" class="date-label"></div>
+  </header>
+
+  <main class="reviews-main">
+    <h1 class="page-title">✏️ Official Scoring Log</h1>
+    <p class="page-lede">
+      Two kinds of official-scoring news, logged separately from the alert feed:
+      <strong>pending rulings</strong> (an at-bat whose charge the Official Scorer has not decided yet —
+      <code>os_ruling_pending_primary</code> / <code>os_ruling_pending_prior</code>) and
+      <strong>official scoring changes</strong> (a play reclassified later, e.g. hit → error).
+      The log is written on every live scan, keeps the earliest observation of each row, survives a
+      refresh (browser storage, 30 dates), and is served from its own storage keys so a change here
+      can never disturb the Replay Feed's alerts.
+    </p>
+
+    <section id="scoring-stats" class="reviews-summary-bar"></section>
+
+    <section id="scoring-live" class="panel scoring-live"></section>
+
+    <h2 class="section-title">Pending official-scorer rulings</h2>
+    <section id="scoring-pending" class="feed-list"></section>
+
+    <h2 class="section-title">Official scoring changes</h2>
+    <section id="scoring-changes" class="feed-list"></section>
+
+    <section class="panel">
+      <h2 class="section-title">How this log is built (and where it stops)</h2>
+      <div class="scroll-x">
+        <table class="boxscore-table">
+          <thead>
+            <tr><th>Behaviour</th><th>What this page does</th><th>Official source</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Pending ruling detection</td>
+              <td>Reads the play-by-play event type <code>os_ruling_pending_primary</code> / <code>os_ruling_pending_prior</code> from the live feed's own event-type registry; the row shows the official description and time.</td>
+              <td><a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB feed (822974)</a></td>
+            </tr>
+            <tr>
+              <td>Scoring-change detection</td>
+              <td>Every completed play's official classification (<code>result.eventType</code>, <code>result.isOut</code>, <code>count.outs</code>, error movements) is snapshotted on each poll and diffed against the previous poll. The first observation is kept.</td>
+              <td><a href="https://statsapi.mlb.com/api/v1.1/game/824027/feed/live?fields=liveData,plays,allPlays,about,atBatIndex,result,event,eventType,isOut,awayScore,homeScore,count,outs,runners,details,movementReason" target="_blank" rel="noopener">MLB feed projection (824027)</a></td>
+            </tr>
+            <tr>
+              <td>Persistence</td>
+              <td>Browser <code>localStorage</code> under its own key prefix (30 dates, 2000 rows), written on every scan; the optional <code>server.mjs</code> bridge (<code>/api/feed-log/scoring</code>) shares the log across browsers when it is running.</td>
+              <td><a href="https://statsapi.mlb.com/api/v1.1/game/775296/feed/live" target="_blank" rel="noopener">MLB feed (775296)</a> · <a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB scoring-changes log</a></td>
+            </tr>
+            <tr>
+              <td>Known limit (flagged, not hidden)</td>
+              <td>A change whose original call was never observed cannot be shown as a before/after pair; the payload carries no scoring-change marker, so a browser that opens the page after the change sees only the final classification.</td>
+              <td><a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB scoring-changes log</a> · <a href="flagged.html">Flagged for Review</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div id="status-line" class="status-line"></div>
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      Unofficial fan project. Live data via the public MLB StatsAPI
+      (<a href="https://statsapi.mlb.com" target="_blank" rel="noopener">statsapi.mlb.com</a>).
+      Not affiliated with MLB or MLB Advanced Media.
+      · <a href="flagged.html">Flagged for Review</a>
+    </p>
+  </footer>
+
+  <script src="assets/js/api.js"></script>
+  <script src="assets/js/ui.js"></script>
+  <script src="assets/js/feed-order.js"></script>
+  <script src="assets/js/reviews.js"></script>
+  <script src="assets/js/feed-log-scoring.js"></script>
+  <script src="assets/js/scoring-log.js"></script>
+</body>
+</html>

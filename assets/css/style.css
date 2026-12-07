@@ -635,3 +635,38 @@ input[type="date"] {
   .atbat { grid-template-columns: 1fr; }
   .forecast-head { grid-template-columns: 1fr; }
 }
+
+/* --- event time, alert status, scoring log ------------------------------ */
+/* The event clock lives next to the game/inning label and always shows
+   seconds: reviews are second-level news, and the point is that the time is
+   the play's own time, not the moment the page fetched it. */
+.when {
+  display: inline-block;
+  margin-left: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.when-soft { font-style: italic; }
+.alert-health {
+  flex-basis: 100%;
+  background: var(--surface);
+  border: 1px solid rgba(46, 160, 67, 0.45);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.page-title { font-size: 22px; margin: 18px 0 6px; }
+.section-title { font-size: 15px; margin: 18px 0 6px; color: var(--text); }
+.page-lede {
+  max-width: 900px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.page-lede code { font-size: 12px; }
+.scoring-live { padding: 10px 14px; }
+.scoring-live:empty { display: none; }

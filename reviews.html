@@ -28,6 +28,7 @@
       <span class="brand-sub">replay feed · all games</span>
     </div>
     <a class="btn btn-ghost" href="index.html">← Scoreboard</a>
+    <a class="btn btn-ghost" href="scoring.html" title="Official-scorer pending rulings and official scoring changes, kept in their own log">✏️ Official Scoring Log</a>
     <div class="date-nav">
       <button class="btn btn-ghost" onclick="ReplayFeed.prevDay()" title="Previous day">←</button>
       <input type="date" id="date-picker" onchange="ReplayFeed.pickDate()" aria-label="Game date">
@@ -36,7 +37,8 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle alert sound — a gentle raindrop chime for new challenges/reviews/boundary calls, official-scorer pending rulings and official scoring changes (not ABS), and the same chime whenever an active review could remove a run already on the scoreboard">🔇 Sound Off</button>
+      <button id="sound-toggle-btn" class="btn btn-ghost" title="Alert sound on/off. Turning it on plays the same 3-second raindrop used for every new feed event, so you can hear exactly what you will get all day">🔇 Sound Off</button>
+      <button id="sound-test-btn" class="btn btn-ghost" title="Play the 3-second alert sound now — it is the same sound every new feed event makes">🔔 Test Sound</button>
       <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
@@ -80,6 +82,14 @@
       conditional possibilities, and an attributable official score after resolution when exposed.
       Possibilities use only runs tied to the reviewed event and are not predictions of the ruling
       or runner placement.
+      Rows are ordered by when the event happened, read from the payload's own play clock
+      (<code>about.startTime</code> / <code>about.endTime</code>) and shown to the second on each
+      card — never by when this page fetched it. Live games are polled every 4 seconds and the
+      list is only rebuilt when a row actually changes, so a new event appears at the top without
+      the list reshuffling underneath you.
+      Official-scorer pending rulings and official scoring changes are also copied into a separate,
+      persistent <a href="scoring.html">Official Scoring Log</a> (its own storage, its own page), so
+      that work never touches the alert path.
       A review is flagged <strong>Runs at Risk</strong> only when the official payload credits one or
       more scoring movements to the very event under review, so an overturn could take those runs
       back off the scoreboard. Unrelated runs from earlier in the same plate appearance (a steal of
@@ -115,8 +125,11 @@
 
   <script src="assets/js/api.js"></script>
   <script src="assets/js/ui.js"></script>
+  <script src="assets/js/feed-order.js"></script>
+  <script src="assets/js/alert-sound.js"></script>
   <script src="assets/js/reviews.js"></script>
   <script src="assets/js/feed-log.js"></script>
+  <script src="assets/js/feed-log-scoring.js"></script>
   <script src="assets/js/reviews-feed.js"></script>
 </body>
 </html>

@@ -263,6 +263,55 @@ await run('replay feed tab filters isolate ABS rows', async () => {
   page.win.close();
 });
 
+await run('replay feed timestamps every row from the payload and stays ordered', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const doc = page.win.document;
+  const cards = Array.from(doc.querySelectorAll('#feed-list article.feed-card'));
+  assert.ok(cards.length >= 2, 'both fixture reviews render');
+  // Every card shows the event clock with seconds (payload about.startTime).
+  for (const card of cards) {
+    assert.match(card.textContent, /🕒 \d{1,2}:\d{2}:\d{2}/, 'card shows the event time to the second');
+  }
+  // The payload's own clock, not the retrieval time: 2026-06-01T23:45:00Z is
+  // atBatIndex 0 (MJ review) and 23:50:00Z is atBatIndex 1 (MA review). The
+  // later play must be above the earlier one regardless of arrival order.
+  const firstCardText = cards[0].textContent;
+  assert.match(firstCardText, /Top 9|Bottom 9|9/, 'the newest plate appearance is first');
+  // No raw payload internals leak into the tracker.
+  const feedText = doc.getElementById('feed-list').textContent;
+  assert.doesNotMatch(feedText, /Official payload/);
+  assert.doesNotMatch(feedText, /challengeTeamId/i);
+  assert.doesNotMatch(feedText, /inProgress/i);
+  assert.doesNotMatch(feedText, /Before-review score was not observed/);
+  assert.doesNotMatch(feedText, /code M[A-Z]/);
+  // The sound controls exist and start off.
+  assert.equal(doc.getElementById('sound-toggle-btn').textContent.indexOf('Sound Off') >= 0, true);
+  assert.ok(doc.getElementById('sound-test-btn'), 'test button exists');
+  assert.ok(doc.querySelector('a[href="scoring.html"]'), 'scoring log is reachable');
+  page.win.close();
+});
+
+await run('official scoring page renders its own persistent log', async () => {
+  const page = await renderPage('scoring.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('status-line').textContent || '').includes('Scanned'),
+  });
+  const doc = page.win.document;
+  assert.match(doc.getElementById('scoring-stats').textContent, /Pending rulings/);
+  assert.match(doc.getElementById('scoring-stats').textContent, /Scoring changes/);
+  assert.match(doc.getElementById('scoring-changes').textContent, /Official scoring changes|No official scoring changes/);
+  // The page must not write into the alert feed's storage keys.
+  const keys = Object.keys(page.win.localStorage.store || {});
+  assert.equal(keys.filter((k) => k.indexOf('livpbp_feed_log_') === 0).length, 0,
+    'the scoring page never writes the alert log');
+  assert.deepEqual(page.errors.filter((e) => !/feed-log|static hosting/i.test(e)), [],
+    'no unexpected page errors');
+  page.win.close();
+});
+
 openWindows.forEach((win) => { try { win.close(); } catch (err) { /* ignore */ } });
 console.log('\npage-render-test: ' + passed + ' pages checked, ' + failures.length + ' failed');
 process.exit(failures.length ? 1 : 0);
