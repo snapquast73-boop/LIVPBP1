@@ -29,10 +29,12 @@ Because the StatsAPI exposes no historical diff marker inside a single snapshot,
 
 | Surface | Rendered Output | Official Source |
 | --- | --- | --- |
-| `reviews.html` → **✏️ Scoring Changes** & **All** tabs | Observed `Initial call` → `Final ruling`, official `Score after play`, attribution note, and link to game/feed | [Published Replay Feed (`LIVPBP1`)](https://snapquast73-boop.github.io/LIVPBP1/reviews.html) · [MLB Scoring Changes Log](https://www.mlb.com/official-information/scoring-changes) |
+| `reviews.html` → **Official Scoring** tab | Dedicated section for `Official Scorer Ruling Pending` and observed scoring changes; these records share the refresh-persistent log but are filtered out of the ordinary review/challenge alert stream | [Published Replay Feed (`LIVPBP1`)](https://snapquast73-boop.github.io/LIVPBP1/reviews.html) · [MLB Scoring Changes Log](https://www.mlb.com/official-information/scoring-changes) · [MLB `eventTypes` Registry](https://statsapi.mlb.com/api/v1/eventTypes) |
 | `reviews.html` → **Flagged** tab | Payload edits without reclassification, vanished plays, or backwards-moving challenge counters | [Published Replay Feed (`LIVPBP1`)](https://snapquast73-boop.github.io/LIVPBP1/reviews.html) · [MLB `gameStatus` Registry](https://statsapi.mlb.com/api/v1/gameStatus) |
 | `game.html` → **Challenges & Reviews** tab | Structured reviews, Official Scorer Ruling Pending entries, and tab badge count | [Published Game View (`LIVPBP1`)](https://snapquast73-boop.github.io/LIVPBP1/game.html?gamePk=775296) · [MLB Feed (`775296`)](https://statsapi.mlb.com/api/v1.1/game/775296/feed/live) |
 | `index.html` → Scoreboard cards | `✏️ N scoring change(s)` badge read from persisted per-date `FeedLog` | [Published Scoreboard (`LIVPBP1`)](https://snapquast73-boop.github.io/LIVPBP1/) · [MLB Schedule (`2024-10-30`)](https://statsapi.mlb.com/api/v1/schedule?sportId=1&date=2024-10-30&hydrate=linescore) |
+
+Replay rows use the source play's `about.endTime` (or `about.startTime` when no end time is supplied) as the event timestamp. `observedAt` records when this browser processed the response and is not shown or substituted for event time; when the official feed has no event time, the row has no event timestamp and sorts after timestamped rows (stable by ID), never by retrieval time. A missing prior play/score is left unknown rather than rendered as 0–0. See the official [MLB live feed](https://statsapi.mlb.com/api/v1.1/game/824027/feed/live).
 
 ### Explicit Verification Limits
 

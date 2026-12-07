@@ -30,6 +30,8 @@ MLB.com's Terms of Use §1 ([`https://www.mlb.com/official-information/terms-of-
 | `gameStatus` registry lookup | Once per page load (`MLBAPI.getGameStatusRegistry()`), cached in memory | 1 | [MLB `gameStatus` Registry](https://statsapi.mlb.com/api/v1/gameStatus) |
 | Hit-forecast player inputs | On-demand when active matchup or `Props & Matchup` tab is visible; cached 10 minutes in memory | Up to 3 per active batter/pitcher pair | [MLB People Stats](https://statsapi.mlb.com/api/v1/people/660271/stats?stats=season,statSplits,gameLog&group=hitting&sitCodes=vl,vr&season=2026) |
 
+The Replay Feed's **15 s** full-scan and **3 s** review-sweep figures are this browser's polling intervals only. It is not an MLB publication-latency guarantee or a promise that each response has already incorporated a just-made ruling; actual freshness also depends on the upstream feed, network, page visibility, and any 429 quiet period. The client does not claim a fastest-possible feed or an MLB latency SLA. The official [StatsAPI live feed](https://statsapi.mlb.com/api/v1.1/game/822974/feed/live) remains the source; exact delivery latency is not verified here.
+
 ---
 
 ## 3. Built-in Rate-Limit & Polite-Client Guards

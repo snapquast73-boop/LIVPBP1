@@ -583,7 +583,8 @@
   function stateBox(state, title) {
     if (!state) return '';
     var items = [
-      ['Score', fmtScore({ away: state.awayScore, home: state.homeScore })],
+      ['Score', (state.awayScore === null && state.homeScore === null) ? ''
+        : fmtScore({ away: state.awayScore, home: state.homeScore })],
       ['Count', (state.balls === null || state.strikes === null) ? '' :
         state.balls + '-' + state.strikes],
       ['Outs', state.outs === null ? '' : String(state.outs)],

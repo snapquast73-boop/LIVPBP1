@@ -200,9 +200,19 @@
   function compareEvents(a, b) {
     var at = (a && a.timestamp) || '';
     var bt = (b && b.timestamp) || '';
+    // A row whose `timestampSource` says the time came from somewhere other than
+    // the event itself is treated as having no event time: it sorts last rather
+    // than borrowing the position of an unrelated clock.
+    if (a && a.timestampSource === null && a.timestamp) at = '';
+    if (b && b.timestampSource === null && b.timestamp) bt = '';
     if (at && !bt) return -1;
     if (!at && bt) return 1;
-    if (at && bt && at !== bt) return at < bt ? 1 : -1;
+    if (at && bt && at !== bt) {
+      var pa = Date.parse(at);
+      var pb = Date.parse(bt);
+      if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) return pb - pa;
+      if (at !== bt) return at < bt ? 1 : -1;
+    }
 
     var ao = (a && a.observedAt) || '';
     var bo = (b && b.observedAt) || '';

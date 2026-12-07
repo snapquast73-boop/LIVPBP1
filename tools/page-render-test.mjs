@@ -210,6 +210,18 @@ await run('game page Challenges & Reviews tab shows tracker and counters', async
   const doc = page.win.document;
   const reviews = doc.getElementById('reviews-wrap').textContent;
   assert.match(reviews, /Before review/);
+  // The stamp is the play's own official event time, never the fetch time.
+  assert.match(reviews, /11:56:00/);
+  assert.match(reviews, /11:49:00/);
+  const reviewCards = [...doc.querySelectorAll('#reviews-wrap .feed-card')];
+  const firstPlayReview = reviewCards.find((card) => /ABS Challenge/.test(card.textContent));
+  assert.ok(firstPlayReview, 'first-play ABS review card is present');
+  assert.match(firstPlayReview.textContent, /Before review\s*\(not observed\)/,
+    'an unobservable before-review score is labelled, never fabricated as 0–0');
+  for (const card of reviewCards) {
+    assert.doesNotMatch(card.textContent, /Before review\s*0–0/,
+      'an unknown score is never rendered as 0–0');
+  }
   assert.match(reviews, /Possible after/);
   assert.match(reviews, /Actual after/);
   assert.match(reviews, /ABS challenge left now/);
@@ -231,8 +243,24 @@ await run('replay feed renders rows, stats, active strip and risk banner', async
   assert.match(doc.getElementById('banner').textContent, /Runs at risk/);
   const feedText = doc.getElementById('feed-list').textContent;
   assert.match(feedText, /COL @ LAA/);
+  assert.match(feedText, /11:56:00/);
   assert.match(feedText, /Before review/);
   assert.match(feedText, /Challenges left/);
+  // Newest event first, by the official event time carried on the card.
+  const stamps = [...doc.querySelectorAll('#feed-list article.feed-card')]
+    .map((card) => card.getAttribute('data-event-time') || '');
+  const real = stamps.filter(Boolean);
+  for (let i = 1; i < real.length; i += 1) {
+    assert.ok(real[i - 1] >= real[i], 'feed rows must be newest-event-first');
+  }
+  // The Official Scoring section is separate, persistent and on the page.
+  const osSection = doc.getElementById('official-scoring');
+  assert.ok(osSection, 'the Official Scoring section exists');
+  assert.match(osSection.textContent, /Official Scoring/);
+  assert.match(osSection.textContent, /Pending rulings/);
+  assert.match(osSection.textContent, /Scoring changes/);
+  assert.ok(doc.getElementById('sound-toggle-btn'), 'the alert-sound toggle exists');
+  assert.ok(doc.getElementById('sound-test-btn'), 'the alert-sound test button exists');
   const storedKey = 'livpbp_feed_log_2026-06-01';
   const storedRaw = page.win.localStorage.getItem(storedKey);
   assert.ok(storedRaw, 'feed log must be persisted to localStorage');

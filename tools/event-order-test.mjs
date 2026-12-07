@@ -121,13 +121,18 @@ check('no published event time stays null — the fetch time is not substituted'
 check('an unobserved before-review score is null and flagged, never 0', () => {
   const f = JSON.parse(JSON.stringify(feed));
   const play = f.liveData.plays.allPlays[1];
-  play.about.atBatIndex = 66; // make it the first play seen in the payload
-  f.liveData.plays.allPlays = [play];
+  f.liveData.plays.allPlays = [play]; // nothing precedes it in this payload
   const entry = Reviews.extractGameReviews(f).find((i) => i.category === 'challenge');
-  assert.equal(entry.scoreBeforeObserved, true);
+  assert.equal(entry.scoreBeforeObserved, false, 'an absent prior play is not an observation');
+  assert.equal(JSON.stringify(entry.scoreBefore), JSON.stringify({ away: null, home: null }));
   assert.equal(Reviews.scoreUnknown({ away: null, home: null }), true);
   assert.equal(Reviews.scoreUnknown({ away: 0, home: 0 }), false,
-    'a real 0–0 is a known score, not a missing one');
+    'a reported 0–0 is a known score, not a missing one');
+
+  // A play that does have a predecessor keeps the reported score.
+  const withPrev = Reviews.extractGameReviews(feed).find((i) => i.category === 'challenge');
+  assert.equal(withPrev.scoreBeforeObserved, true);
+  assert.equal(JSON.stringify(withPrev.scoreBefore), JSON.stringify({ away: 0, home: 1 }));
 });
 
 check('the played cards contain no raw payload field names or engineering notes', () => {

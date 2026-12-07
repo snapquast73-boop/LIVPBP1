@@ -567,6 +567,7 @@
       // No event time yet: the play has not been published. Left null on
       // purpose so the row shows an unobserved stamp rather than a fetch time.
       timestamp: null,
+      timestampSource: null,
       observedAt: new Date().toISOString(),
     };
   }
@@ -778,12 +779,18 @@
     var risk = entries.filter(function (e) { return e.runsAtRisk > 0; });
     var changes = entries.filter(function (e) { return e.category === 'scoring_change'; });
     var flagged = allEntries().filter(function (e) { return e.category === 'irregularity'; });
+    // Pending official-scorer rulings are counted here from the same official
+    // event types the dedicated Official Scoring section logs, but this is only
+    // a count in the summary bar: the records themselves stay out of the alert
+    // stream and in their own section.
+    var osPending = entries.filter(function (e) { return e.category === 'os_pending'; });
 
     var boxes = [
       ['Reviews & Challenges', nonAbs.length],
       ['ABS Challenges', abs.length],
       ['Under Review', active.length],
       ['Runs at Risk', risk.length],
+      ['Official Scoring Pending', osPending.length],
       ['✏️ Scoring Changes', changes.length],
       ['Flagged', flagged.length],
     ];
@@ -960,8 +967,9 @@
   function stateHtml(state, title) {
     if (!state) return '';
     var items = [
-      ['Score', (state.awayScore === null || state.homeScore === null) ? ''
-        : state.awayScore + '–' + state.homeScore],
+      ['Score', (state.awayScore === null && state.homeScore === null) ? ''
+        : (state.awayScore === null ? '' : state.awayScore) + '–' +
+          (state.homeScore === null ? '' : state.homeScore)],
       ['Count', (state.balls === null || state.strikes === null) ? ''
         : state.balls + '-' + state.strikes],
       ['Outs', state.outs === null ? '' : String(state.outs)],

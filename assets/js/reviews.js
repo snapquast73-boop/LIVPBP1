@@ -221,7 +221,10 @@
    * use `scoreUnknown()`, which leaves the cell blank instead of printing 0.
    */
   function scoreBeforePlay(prevPlay) {
-    if (!prevPlay) return { away: 0, home: 0 };
+    // No previous play in the payload does NOT mean "the game started 0–0": the
+    // page may have opened mid-game, or the payload may be a partial window. An
+    // unknown score stays unknown (null) and is rendered blank, never as 0.
+    if (!prevPlay) return { away: null, home: null };
     return scoreFromResult(prevPlay);
   }
 
@@ -246,6 +249,20 @@
     if (a.startTime) return a.startTime;
     if (ev.endTime) return ev.endTime;
     if (ev.startTime) return ev.startTime;
+    return null;
+  }
+
+  /**
+   * Which official field the event time came from, so a reader (and the feed's
+   * sort) can tell a real event stamp apart from a row that has none.
+   */
+  function eventTimeSourceOf(about, playEvent) {
+    var a = about || {};
+    var ev = playEvent || {};
+    if (typeof a.endTime === 'string' && a.endTime) return 'about.endTime';
+    if (typeof a.startTime === 'string' && a.startTime) return 'about.startTime';
+    if (typeof ev.endTime === 'string' && ev.endTime) return 'playEvents.endTime';
+    if (typeof ev.startTime === 'string' && ev.startTime) return 'playEvents.startTime';
     return null;
   }
 
@@ -482,6 +499,8 @@
           // The event's own official time (never the poll time).
           timestamp: eventTimeOf(about, gameData,
             d.playIndex === null || d.playIndex === undefined ? null : (play.playEvents || [])[d.playIndex]),
+          timestampSource: eventTimeSourceOf(about,
+            d.playIndex === null || d.playIndex === undefined ? null : (play.playEvents || [])[d.playIndex]),
           observedAt: new Date().toISOString(),
         };
 
@@ -555,6 +574,7 @@
             name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
           },
           timestamp: eventTimeOf(about, gameData, ev),
+          timestampSource: eventTimeSourceOf(about, ev),
           observedAt: new Date().toISOString(),
         });
       });
@@ -602,6 +622,7 @@
         halfInning: about.halfInning,
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
         timestamp: eventTimeOf(about, gameData, null),
+        timestampSource: eventTimeSourceOf(about, null),
       };
     });
     return snap;
@@ -655,6 +676,7 @@
           // The play's own official time, so the row sits where the event
           // happened rather than where the poll happened to notice it.
           timestamp: after.timestamp || null,
+          timestampSource: after.timestampSource || null,
           observedAt: new Date().toISOString(),
         });
         return;
@@ -674,6 +696,7 @@
           detail: 'Description/RBI/score changed with no change to the official ' +
             'classification (' + (before.eventType || '?') + '). Not corrected or hidden.',
           timestamp: after.timestamp || null,
+          timestampSource: after.timestampSource || null,
           observedAt: new Date().toISOString(),
         });
       }
@@ -691,6 +714,7 @@
         label: 'Play disappeared from payload',
         detail: 'Play ' + key + ' was present in the previous poll and is absent now.',
         timestamp: prev.plays[key].timestamp || null,
+        timestampSource: prev.plays[key].timestampSource || null,
         observedAt: new Date().toISOString(),
       });
     });
@@ -737,6 +761,7 @@
     classifyReview: classifyReview,
     outcomeText: outcomeText,
     eventTimeOf: eventTimeOf,
+    eventTimeSourceOf: eventTimeSourceOf,
     scoreUnknown: scoreUnknown,
     gameStateOf: gameStateOf,
     counterSnapshot: counterSnapshot,

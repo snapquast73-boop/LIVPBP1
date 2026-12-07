@@ -35,10 +35,16 @@ const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? va
 // (manager challenges) and gameData.absChallenges[side].usedSuccessful/usedFailed/
 // remaining (ABS). A missing field stays missing — never zero-filled.
 const snapshots = new Map();
+const eventTimesByGame = new Map();
 for (const g of games) {
   const pk = g.gamePk;
   const data = JSON.parse(readFileSync(join(feedsDir, `${pk}.json`), 'utf8'));
   assert.equal(data.gamePk, pk, `Feed gamePk mismatch for ${pk}`);
+  const officialEventTimes = (data.liveData?.plays?.allPlays ?? []).flatMap((play) => {
+    const about = play.about ?? {};
+    return [about.endTime || about.startTime].filter((value) => typeof value === 'string');
+  });
+  eventTimesByGame.set(pk, new Set(officialEventTimes));
   const gd = data.gameData ?? {};
   const side = (obj, s) => {
     const t = obj?.[s];
@@ -151,6 +157,31 @@ for (const card of feedCards) {
   );
 }
 
+// Event-time labels must come verbatim from the matching official play, and
+// rendered rows must be newest event first. Unknown event times sort after
+// timestamped rows instead of falling back to retrieval time.
+let priorEventTime = Infinity;
+let unknownTimeSeen = false;
+for (const card of feedCards) {
+  const timeText = [...card.querySelectorAll('.muted.small')]
+    .map((node) => node.textContent.trim())
+    .find((text) => text.startsWith('Event time:'));
+  if (!timeText) {
+    unknownTimeSeen = true;
+    continue;
+  }
+  assert.equal(unknownTimeSeen, false, 'timestamped rows must precede rows without event time');
+  const timestamp = timeText.slice('Event time:'.length).trim();
+  const gamePk = Number(card.querySelector('a[href*="game.html?gamePk="]')?.getAttribute('href')
+    .match(/gamePk=(\d+)/)?.[1]);
+  assert.ok(eventTimesByGame.get(gamePk)?.has(timestamp),
+    `event timestamp ${timestamp} must match an about.endTime/startTime from official feed ${gamePk}`);
+  const parsed = Date.parse(timestamp);
+  assert.ok(Number.isFinite(parsed), `event timestamp ${timestamp} must parse`);
+  assert.ok(parsed <= priorEventTime, 'Replay Feed rows must be ordered by event time, newest first');
+  priorEventTime = parsed;
+}
+
 // ------------------------------------------------------- counters: exact match
 // Every rendered counter string must be reproducible from an official field, and
 // must belong to one of the two teams in that row's game.
@@ -202,6 +233,7 @@ const summaryLabels = [
   'ABS Challenges',
   'Under Review',
   'Runs at Risk',
+  'Official Scoring Pending',
   '✏️ Scoring Changes',
   'Flagged',
 ];
@@ -295,7 +327,7 @@ const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.d
 assert.deepEqual(
   tabFilters,
   ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'scoring_change', 'irregularity'],
-  'Replay Feed filter tabs changed'
+  'Replay Feed filter tabs changed (official scoring is its own section, not a filter tab)'
 );
 assert.equal(
   doc.querySelector('#feed-tabs button.tab-on')?.dataset.tab,
