@@ -2,12 +2,13 @@
  * api.js — MLB StatsAPI client.
  *
  * Every endpoint used here was verified against the live public API
- * (statsapi.mlb.com) on 2026-11-20; the request/response shapes and the source
+ * (statsapi.mlb.com) on 2026-12-07; the request/response shapes and the source
  * links are recorded in docs/verification-report.md.
  *
  * The API is keyless and sends CORS headers, so a static GitHub Pages site can
- * call it directly from the browser. See docs/api-compliance.md for the terms
- * this client is written to respect.
+ * call it directly from the browser. Requests intentionally stay CORS-simple
+ * GETs (no custom headers) to avoid OPTIONS preflight round-trip latency.
+ * See docs/api-compliance.md for the terms this client is written to respect.
  * ==========================================================================*/
 (function (global) {
   'use strict';
@@ -22,6 +23,7 @@
   // request is issued at all, so a host that asked us to slow down never sees
   // a retry storm from this page.
   var quietUntil = 0;
+  var lastRttMs = null;
   var memo = new Map();
 
   function now() {
@@ -34,6 +36,20 @@
 
   function quietRemainingMs() {
     return Math.max(0, quietUntil - now());
+  }
+
+  function lastLatencyMs() {
+    return lastRttMs;
+  }
+
+  /**
+   * Convert MLB StatsAPI `metaData.timeStamp` (`YYYYMMDD_HHMMSS` UTC) to ISO-8601
+   * UTC string (`YYYY-MM-DDTHH:MM:SSZ`), or `''` if malformed.
+   */
+  function parseTimecodeToIso(tc) {
+    var m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/.exec(String(tc || '').trim());
+    if (!m) return '';
+    return m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] + 'Z';
   }
 
   /**
@@ -63,6 +79,7 @@
       attempt += 1;
       var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       var timer = controller ? setTimeout(function () { controller.abort(); }, timeout) : null;
+      var startedAt = now();
       try {
         var res = await fetch(url, {
           mode: 'cors',
@@ -84,6 +101,7 @@
         }
 
         var value = await res.json();
+        lastRttMs = Math.max(0, now() - startedAt);
         if (cacheKey) memo.set(cacheKey, { at: now(), value: value });
         return value;
       } catch (err) {
@@ -121,8 +139,117 @@
 
   function getGameLive(gamePk, options) {
     var opts = options || {};
-    var qs = opts.fields ? '?fields=' + encodeURIComponent(opts.fields) : '';
+    var params = [];
+    if (opts.timecode) params.push('timecode=' + encodeURIComponent(opts.timecode));
+    if (opts.fields) params.push('fields=' + encodeURIComponent(opts.fields));
+    var qs = params.length ? '?' + params.join('&') : '';
     return request(BASE_V11 + '/game/' + encodeURIComponent(gamePk) + '/feed/live' + qs, opts);
+  }
+
+  /**
+   * Ordered list of second-precision UTC snapshot timecodes (`YYYYMMDD_HHMMSS`)
+   * published for a game. Verified against live statsapi.mlb.com on 2026-12-07.
+   */
+  function getGameTimestamps(gamePk, options) {
+    return request(BASE_V11 + '/game/' + encodeURIComponent(gamePk) + '/feed/live/timestamps',
+      options || { retries: 0, timeout: 10000 });
+  }
+
+  /**
+   * Incremental RFC-6902-style JSON diff from `startTimecode` (optionally up to
+   * `options.endTimecode`). When outside the patch window MLB returns a full
+   * feed object instead of an array of `{ diff: [...] }` envelopes.
+   */
+  function getGameDiffPatch(gamePk, startTimecode, options) {
+    var opts = options || {};
+    var params = ['startTimecode=' + encodeURIComponent(startTimecode)];
+    if (opts.endTimecode) params.push('endTimecode=' + encodeURIComponent(opts.endTimecode));
+    return request(BASE_V11 + '/game/' + encodeURIComponent(gamePk) + '/feed/live/diffPatch?' +
+      params.join('&'), opts);
+  }
+
+  /**
+   * Games modified since `updatedSinceIso` (e.g. `2026-06-01T00:00:00Z`).
+   * Useful for detecting delayed post-game official scoring revisions without
+   * scanning unchanged games.
+   */
+  function getGameChanges(updatedSinceIso, options) {
+    var opts = options || {};
+    var params = [
+      'sportId=' + SPORT_ID,
+      'updatedSince=' + encodeURIComponent(updatedSinceIso),
+    ];
+    if (opts.fields) params.push('fields=' + encodeURIComponent(opts.fields));
+    return request(BASE_V1 + '/game/changes?' + params.join('&'),
+      Object.assign({ retries: 0, timeout: 15000 }, opts));
+  }
+
+  function decodePointerSegment(seg) {
+    return String(seg).replace(/~1/g, '/').replace(/~0/g, '~');
+  }
+
+  /**
+   * Apply MLB `feed/live/diffPatch` response (`[{ diff: [{op, path, value}] }]`)
+   * to a cloned copy of `baseDoc`. If `payload` is already a full feed object,
+   * returns it directly. Returns `null` if any patch operation cannot be applied
+   * cleanly so the caller can fall back to a full `feed/live` fetch.
+   */
+  function applyDiffPatch(baseDoc, payload) {
+    if (!payload) return null;
+    if (!Array.isArray(payload)) {
+      return payload && payload.gamePk && payload.liveData ? payload : null;
+    }
+    if (!payload.length) return baseDoc;
+    if (!baseDoc || typeof baseDoc !== 'object') return null;
+    var doc;
+    try {
+      doc = JSON.parse(JSON.stringify(baseDoc));
+    } catch (_) {
+      return null;
+    }
+    try {
+      for (var i = 0; i < payload.length; i += 1) {
+        var ops = (payload[i] && Array.isArray(payload[i].diff)) ? payload[i].diff : [];
+        for (var j = 0; j < ops.length; j += 1) {
+          var op = ops[j];
+          if (!op || typeof op.path !== 'string') continue;
+          if (op.path === '' || op.path === '/') {
+            if (op.op === 'replace' || op.op === 'add') doc = op.value;
+            continue;
+          }
+          var parts = op.path.replace(/^\//, '').split('/').map(decodePointerSegment);
+          var parent = doc;
+          for (var k = 0; k < parts.length - 1; k += 1) {
+            if (parent === null || parent === undefined) return null;
+            parent = parent[parts[k]];
+          }
+          if (parent === null || parent === undefined) return null;
+          var key = parts[parts.length - 1];
+          if (Array.isArray(parent)) {
+            if (op.op === 'add') {
+              if (key === '-') parent.push(op.value);
+              else parent.splice(Number(key), 0, op.value);
+            } else if (op.op === 'replace') {
+              var rIdx = Number(key);
+              if (rIdx < 0 || rIdx >= parent.length) return null;
+              parent[rIdx] = op.value;
+            } else if (op.op === 'remove') {
+              var dIdx = Number(key);
+              if (dIdx < 0 || dIdx >= parent.length) return null;
+              parent.splice(dIdx, 1);
+            }
+          } else if (typeof parent === 'object') {
+            if (op.op === 'add' || op.op === 'replace') parent[key] = op.value;
+            else if (op.op === 'remove') delete parent[key];
+          } else {
+            return null;
+          }
+        }
+      }
+      return doc;
+    } catch (_) {
+      return null;
+    }
   }
 
   function getPlayByPlay(gamePk, options) {
@@ -167,7 +294,7 @@
     params.push('fields=' + encodeURIComponent(
       'stats,type,displayName,group,splits,season,stat,split,code,description,' +
       'avg,atBats,hits,homeRuns,rbi,baseOnBalls,strikeOuts,plateAppearances,obp,slg,ops,' +
-      'gamesPlayed,date,isHome,hitsPerNine,avg,inningsPitched,era,game'
+      'gamesPlayed,date,isHome,hitsPerNine,inningsPitched,era,game'
     ));
     var url = BASE_V1 + '/people/' + encodeURIComponent(playerId) + '/stats?' + params.join('&');
     return request(url, {
@@ -203,6 +330,11 @@
     getSchedule: getSchedule,
     getScheduleStatus: getScheduleStatus,
     getGameLive: getGameLive,
+    getGameTimestamps: getGameTimestamps,
+    getGameDiffPatch: getGameDiffPatch,
+    getGameChanges: getGameChanges,
+    applyDiffPatch: applyDiffPatch,
+    parseTimecodeToIso: parseTimecodeToIso,
     getPlayByPlay: getPlayByPlay,
     getBoxscore: getBoxscore,
     getLinescore: getLinescore,
@@ -212,5 +344,6 @@
     getVsPlayer: getVsPlayer,
     seasonOf: seasonOf,
     quietRemainingMs: quietRemainingMs,
+    lastLatencyMs: lastLatencyMs,
   };
 })(window);
