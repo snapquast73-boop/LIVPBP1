@@ -2,6 +2,7 @@
 
 [Open the Scoreboard](https://snapquast73-boop.github.io/LIVPBP1/) ·
 [Replay Feed](https://snapquast73-boop.github.io/LIVPBP1/reviews.html) ·
+[Official Scoring Log](https://snapquast73-boop.github.io/LIVPBP1/scoring.html) ·
 [Flagged for Review](https://snapquast73-boop.github.io/LIVPBP1/flagged.html) ·
 [Source Provenance](SOURCE-PROVENANCE.md) ·
 [Verification Report](docs/verification-report.md)
@@ -42,6 +43,7 @@ and adding direct per-row official source links. See
 - **Scoreboard (`index.html`)** — Every MLB game for any date (`←` / date picker / `→` / `Today`), filterable by **All**, **Live**, **Final**, **Scheduled**, and **🚨 In Review**, with team logos, W–L records, scores, inning & outs, venue, W/L/SV decisions, probable pitchers, scoring-change badges, and an active Under-Review banner.
 - **Game View (`game.html?gamePk=<id>`)** — Current batter vs. pitcher matchup, balls/strikes/outs indicator dots, live bases diamond, on-deck/in-the-hole batters, inning-by-inning linescore (`R / H / E / LOB`), newest-first **Play-by-Play** with review chips, full **Batting & Pitching Box Scores**, a transparent two-sided **Hit Forecast** (`assets/js/props.js`), and a **Challenges & Reviews** tab with possible/official-after score values, source event timestamps, and official counters. A pre-review score is not shown as live-observed when that observation cannot be established. Every linescore row, box-score row, and review card links directly to its official `feed/live` response.
 - **Replay Feed (`reviews.html`)** — League-wide review/challenge feed ordered by official event time (newest first), across **All**, **ABS**, **Challenges**, **Reviews**, **Boundary Calls**, **Under Review**, **Runs at Risk**, and **Flagged**. A separate persistent **Official Scoring Log** holds pending rulings and observed scoring changes outside alert playback. The page targets a 5-second scan while games are live; a soft three-second sound can be toggled and previewed. Feed times use official play timestamps where present; unknown times stay blank. Each row links directly to its game's official live feed.
+- **Official Scoring Log (`scoring.html`)** — A dedicated, **separate page** for Official Scorer Ruling Pending and official scoring changes, kept out of the alert feed so logging them never disrupts live alerts. It scans the same public StatsAPI, keeps its own per-date diff baseline, writes only scoring entries into the shared `localStorage` log (so they survive a refresh), and never triggers the alert sound or the replay-feed banner. Each row links to its game and its official `feed/live` payload.
 - **Flagged for Review (`flagged.html`)** — Public audit log of every unverified item and upstream data irregularity, with blank cells where values cannot be confirmed from an official source and direct links to official endpoints.
 
 ---
