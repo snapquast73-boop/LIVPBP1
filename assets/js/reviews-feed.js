@@ -290,7 +290,7 @@
 
   /* ------------------------------------------------------------------ scan */
 
-  function scheduleNextScan(games) {
+  function scheduleNextScan(games, overrideMs) {
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     if (ticker) { clearInterval(ticker); ticker = null; }
     var live = (games || []).some(function (g) {
@@ -301,7 +301,9 @@
     });
     // A finished game is still re-read: MLB edits official scoring after the
     // final out, and that is exactly the change the scoring log must capture.
-    var delay = live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS);
+    var delay = Number.isFinite(overrideMs)
+      ? overrideMs
+      : (live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS));
     countdown = Math.round(delay / 1000);
     paintCountdown();
     ticker = setInterval(function () {
@@ -364,9 +366,10 @@
         });
         renderAll();
         setStatus('Error scanning schedule: ' + err.message);
-        // Retry quickly: a single failed schedule request should not cost the
-        // feed a full idle interval of missed events.
-        scheduleNextScan([{ status: { abstractGameState: 'Live' } }]);
+        // Retry quickly, but keep the pace bounded: a failing request should not
+        // cost the feed a full idle interval, yet a failing API should also not
+        // be hit every 4 s forever.
+        scheduleNextScan([{ status: { abstractGameState: 'Live' } }], 15000);
       })
       .then(function () { scanning = false; });
   }

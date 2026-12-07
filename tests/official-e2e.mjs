@@ -70,6 +70,18 @@ async function loadPayloads() {
   };
 }
 
+/**
+ * CI diagnostic switch. An unexpected page error / console error / nonzero exit
+ * would otherwise be reported only as "process completed with exit code 1" (the
+ * job log artifact is not always retrievable), which hides which assertion
+ * failed. With E2E_DIAG=1 every check prints its outcome and page errors print
+ * their stack, so a failing run says what broke.
+ */
+const DIAG = process.env.E2E_DIAG === '1';
+function diag(...args) {
+  if (DIAG) console.log(...args);
+}
+
 const official = await loadPayloads();
 
 /* ------------------------------------------------------------ page driver */
@@ -525,6 +537,8 @@ const feedPage = await openPage('reviews.html', `?date=${DATE}`);
 const feedCards = () => all(feedPage.doc, '#feed-list .feed-card');
 
 check('replay feed loads with no page error', () => {
+  if (DIAG && feedPage.pageErrors.length) console.log('PAGE ERRORS', feedPage.pageErrors);
+  if (DIAG && feedPage.consoleErrors.length) console.log('CONSOLE ERRORS', feedPage.consoleErrors);
   assert.deepEqual(feedPage.pageErrors, []);
   assert.deepEqual(feedPage.consoleErrors, []);
 });
