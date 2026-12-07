@@ -11,9 +11,9 @@
   'use strict';
 
   var HYDRATE = 'team,linescore,probablePitcher,decisions,review,flags';
-  var LIVE_POLL_MS = 20000;      // full hydrated schedule while a game is live
+  var LIVE_POLL_MS = 5000;       // full hydrated schedule while a game is live
   var IDLE_POLL_MS = 60000;      // nothing live
-  var STATUS_SWEEP_MS = 5000;    // lean status-only sweep while live
+  var STATUS_SWEEP_MS = 2000;    // lean status-only sweep while live
 
   var currentDate = UI.todayStr();
   var currentFilter = 'all';
@@ -107,7 +107,7 @@
         renderBanner();
         renderTabs();
         renderGames();
-        setStatus('Updated ' + new Date().toLocaleTimeString() + ' · ' + games.length +
+        setStatus('Updated ' + UI.formatTimeSeconds(new Date().toISOString()) + ' · ' + games.length +
           ' game(s)' + (MLBAPI.quietRemainingMs() > 0 ? ' · API asked us to slow down' : ''));
       })
       .catch(function (err) {
