@@ -537,28 +537,66 @@
       }).join(' · ') + '</div>';
   }
 
+  function fmtScore(score) {
+    if (!score || (score.away === null && score.home === null)) return '';
+    return (score.away === null ? '–' : score.away) + '–' +
+      (score.home === null ? '' : score.home);
+  }
+
+  function trackerRow(label, value, note) {
+    return '<div class="tracker-row"><span class="stat-lbl">' + UI.esc(label) +
+      '</span><span>' + UI.esc(value) +
+      (note ? ' <span class="muted">(' + UI.esc(note) + ')</span>' : '') + '</span></div>';
+  }
+
+  /**
+   * Score tracker, in plain language. A score the payload does not carry is
+   * left blank and labelled "not observed" — never printed as a zero — and the
+   * cell is not decorated with field names or engineering notes.
+   */
   function scoreTracker(entry) {
     var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc((before.away === null ? '—' : before.away) + '–' +
-          (before.home === null ? '—' : before.home)) + '</span></div>',
-    ];
+    var known = entry.scoreBeforeObserved !== false && fmtScore(before) !== '';
+    var rows = [];
+    rows.push(known ? trackerRow('Before review', fmtScore(before))
+      : trackerRow('Before review', '', 'not observed'));
     if (possible) {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
-        UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
+      rows.push(trackerRow('Possible after', fmtScore(possible),
+        'if the reviewed run(s) come off'));
     } else if (entry.runsAtRisk) {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
-        'score impact pending</span></div>');
+      rows.push(trackerRow('Possible after', '', 'score impact pending'));
     }
     if (actual && (actual.away !== null || actual.home !== null)) {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
-        UI.esc((actual.away === null ? '—' : actual.away) + '–' +
-          (actual.home === null ? '—' : actual.home)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
+      rows.push(trackerRow('Actual after', fmtScore(actual)));
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    var html = '<div class="tracker">' + rows.join('') + '</div>';
+    if (!known) {
+      html += '<div class="muted small">The before-review score was not visible yet when ' +
+        'this page first saw the play.</div>';
+    }
+    return html;
+  }
+
+  /** Official game state at the reviewed play, blank where the payload is. */
+  function stateBox(state, title) {
+    if (!state) return '';
+    var items = [
+      ['Score', fmtScore({ away: state.awayScore, home: state.homeScore })],
+      ['Count', (state.balls === null || state.strikes === null) ? '' :
+        state.balls + '-' + state.strikes],
+      ['Outs', state.outs === null ? '' : String(state.outs)],
+      ['Batter', state.batter || ''],
+      ['Pitcher', state.pitcher || ''],
+    ];
+    var shown = items.filter(function (p) { return p[1] !== ''; });
+    if (!shown.length) return '';
+    return '<div class="state-box"><div class="stat-lbl">' + UI.esc(title) + '</div>' +
+      shown.map(function (p) {
+        return '<div class="state-item"><span class="muted">' + UI.esc(p[0]) + '</span> ' +
+          UI.esc(p[1]) + '</div>';
+      }).join('') + '</div>';
   }
 
   function reviewCard(entry) {
@@ -570,6 +608,10 @@
     if (entry.pitchCountBefore !== undefined) {
       challengeBits.push('pitch ' + (entry.pitchNumber || '') + ' (after ' +
         entry.pitchCountBefore + ')');
+    }
+    if (entry.timestamp) {
+      challengeBits.unshift(UI.isToday(entry.timestamp)
+        ? UI.formatClock(entry.timestamp) : UI.formatStamp(entry.timestamp));
     }
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
@@ -586,7 +628,9 @@
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
       (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
-      (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +
+      stateBox(entry.stateBefore, 'Game state before') +
+      stateBox(entry.stateAfter, 'Game state after') +
+      (entry.counterLine ? '<div class="counter-line">' + UI.esc(entry.counterLine) + '</div>' : '') +
       '<div class="muted small"><a href="' + UI.esc(feedUrl()) +
         '" target="_blank" rel="noopener">MLB feed</a></div>' +
       '</div>';
@@ -595,9 +639,7 @@
   function renderReviews(feed) {
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
-    var items = lastReviews.slice().sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    var items = UI.sortEvents(lastReviews);
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
       return;

@@ -212,10 +212,41 @@
     };
   }
 
+  /**
+   * Score on the field immediately before a play, taken verbatim from the
+   * previous play's official `result.awayScore/homeScore`. When the reviewed
+   * event is the first play of the game (nothing precedes it) the score is the
+   * official 0–0 opening state. A value the payload does not carry stays null —
+   * it is never filled in with a guess. Callers that need to show a null score
+   * use `scoreUnknown()`, which leaves the cell blank instead of printing 0.
+   */
   function scoreBeforePlay(prevPlay) {
     if (!prevPlay) return { away: 0, home: 0 };
-    var s = scoreFromResult(prevPlay);
-    return { away: s.away === null ? 0 : s.away, home: s.home === null ? 0 : s.home };
+    return scoreFromResult(prevPlay);
+  }
+
+  /** True when the pre-review score was not observable in the payload. */
+  function scoreUnknown(score) {
+    return !score || (score.away === null && score.home === null);
+  }
+
+  /**
+   * The time the reviewed event happened, as the official payload states it:
+   * the play's `about.endTime` for a completed play, else its `about.startTime`,
+   * else a pitch event's own `startTime`/`endTime`. `gameDate` (the scheduled
+   * first pitch) is deliberately NOT a fallback: it is not the event time. When
+   * the payload carries no event time this returns null and the UI leaves the
+   * stamp blank, marking it unobserved — the retrieval time is never shown as
+   * if it were the event time.
+   */
+  function eventTimeOf(about, gameData, playEvent) {
+    var a = about || {};
+    var ev = playEvent || {};
+    if (a.endTime) return a.endTime;
+    if (a.startTime) return a.startTime;
+    if (ev.endTime) return ev.endTime;
+    if (ev.startTime) return ev.startTime;
+    return null;
   }
 
   function challengerInfo(rd, description, gameData, awayAbbr, homeAbbr) {
@@ -282,6 +313,52 @@
   }
 
   /**
+   * The official live game state at one play, read field by field from the
+   * payload: score, count, outs, batter, pitcher and inning. Every value is the
+   * payload's own; a value it does not carry stays null so the UI can leave the
+   * cell blank instead of printing a zero it was never told.
+   *
+   * Base runners are included only from `liveData.linescore.offense`, which the
+   * payload reports for the game's *current* state. For any earlier play the
+   * bases are left null (not observed) rather than reconstructed by inference.
+   */
+  function gameStateOf(play, gameData, linescore, isCurrentPlay) {
+    var p = play || {};
+    var about = p.about || {};
+    var result = p.result || {};
+    var count = p.count || {};
+    var offense = isCurrentPlay ? ((linescore && linescore.offense) || {}) : {};
+    function who(r) {
+      return r && r.fullName ? r.fullName : null;
+    }
+    return {
+      awayScore: typeof result.awayScore === 'number' ? result.awayScore : null,
+      homeScore: typeof result.homeScore === 'number' ? result.homeScore : null,
+      balls: typeof count.balls === 'number' ? count.balls : null,
+      strikes: typeof count.strikes === 'number' ? count.strikes : null,
+      outs: typeof count.outs === 'number' ? count.outs : null,
+      inning: about.inning === undefined ? null : about.inning,
+      halfInning: about.halfInning || '',
+      batter: who(p.matchup && p.matchup.batter),
+      batterId: (p.matchup && p.matchup.batter && p.matchup.batter.id) || null,
+      pitcher: who(p.matchup && p.matchup.pitcher),
+      pitcherId: (p.matchup && p.matchup.pitcher && p.matchup.pitcher.id) || null,
+      // True only for the game's current play; anything earlier has no
+      // payload-reported base state, so the UI shows no runner line at all
+      // rather than claiming "bases empty" it cannot know.
+      basesObserved: isCurrentPlay === true,
+      onFirst: isCurrentPlay ? who(offense.onFirst) : null,
+      onSecond: isCurrentPlay ? who(offense.onSecond) : null,
+      onThird: isCurrentPlay ? who(offense.onThird) : null,
+      event: result.event || '',
+      eventType: result.eventType || '',
+      atBatIndex: about.atBatIndex === undefined ? null : about.atBatIndex,
+      timestamp: eventTimeOf(about, gameData, null),
+      capturedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
    * Parse every review/challenge in one game feed.
    * `feed` is the /feed/live payload.
    */
@@ -293,6 +370,9 @@
     var homeAbbr = teamAbbr(gameData, 'home');
     var gamePk = (gameData.game && gameData.game.pk) || (feed.gamePk || null);
     var counters = counterSnapshot(feed);
+    var linescore = feed.liveData.linescore || {};
+    var currentPlayIdx = feed.liveData.plays.currentPlay
+      ? (feed.liveData.plays.currentPlay.about || {}).atBatIndex : null;
     var items = [];
 
     plays.forEach(function (play, playIdx) {
@@ -302,6 +382,7 @@
       if (!details.length) return;
       var prev = playIdx > 0 ? plays[playIdx - 1] : null;
       var before = scoreBeforePlay(prev);
+      var beforeObserved = !scoreUnknown(before);
       var after = scoreFromResult(play);
       var half = about.halfInning || '';
       var battingSide = String(half).toLowerCase() === 'top' ? 'away' : 'home';
@@ -382,6 +463,7 @@
           runsAtRisk: inProgress ? scoring.length : 0,
           scoringRunners: scoring,
           scoreBefore: before,
+          scoreBeforeObserved: beforeObserved,
           scoreActual: after,
           possibleAfter: possible,
           challengerSide: challenger.side,
@@ -393,7 +475,14 @@
           countersSummary: countersSummary(counters, awayAbbr, homeAbbr),
           counters: counters,
           gameStatus: (gameData.status && gameData.status.detailedState) || '',
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          // Official state of the game before the reviewed play and after it.
+          stateBefore: gameStateOf(prev, gameData, linescore, false),
+          stateAfter: gameStateOf(play, gameData, linescore,
+            currentPlayIdx === null || currentPlayIdx === about.atBatIndex),
+          // The event's own official time (never the poll time).
+          timestamp: eventTimeOf(about, gameData,
+            d.playIndex === null || d.playIndex === undefined ? null : (play.playEvents || [])[d.playIndex]),
+          observedAt: new Date().toISOString(),
         };
 
         if (d.playIndex !== null && d.playIndex !== undefined) {
@@ -454,6 +543,7 @@
           runsAtRisk: 0,
           scoringRunners: [],
           scoreBefore: scoreBeforePlay(playIdx > 0 ? plays[playIdx - 1] : null),
+          scoreBeforeObserved: !scoreUnknown(scoreBeforePlay(playIdx > 0 ? plays[playIdx - 1] : null)),
           scoreActual: scoreFromResult(play),
           possibleAfter: null,
           batter: {
@@ -464,9 +554,8 @@
             id: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.id) || null,
             name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
           },
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
-          note: 'A pending official-scorer ruling decides how the play is charged; ' +
-            'it never removes a run from the score.',
+          timestamp: eventTimeOf(about, gameData, ev),
+          observedAt: new Date().toISOString(),
         });
       });
     });
@@ -512,6 +601,7 @@
         inning: about.inning,
         halfInning: about.halfInning,
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
+        timestamp: eventTimeOf(about, gameData, null),
       };
     });
     return snap;
@@ -543,7 +633,12 @@
         (before.errors !== after.errors);
       if (reclassified) {
         changes.push({
-          id: String(next.gamePk) + ':' + key + ':score',
+          // The id includes the change itself (initial call -> final ruling), so
+          // a fresh poll that sees the same reclassification produces the same
+          // id and the log de-duplicates it instead of appending a duplicate
+          // row that would re-alert and re-order the feed.
+          id: String(next.gamePk) + ':' + key + ':score:' + before.eventType +
+            '>' + after.eventType + (before.isOut !== after.isOut ? ':out' : ''),
           gamePk: next.gamePk,
           awayAbbr: next.awayAbbr,
           homeAbbr: next.homeAbbr,
@@ -557,9 +652,10 @@
           to: { event: after.event, eventType: after.eventType, isOut: after.isOut },
           description: after.description,
           scoreActual: { away: after.awayScore, home: after.homeScore },
-          timestamp: new Date().toISOString(),
-          note: 'Observed by diffing consecutive StatsAPI polls; the payload carries no ' +
-            'scoring-change marker.',
+          // The play's own official time, so the row sits where the event
+          // happened rather than where the poll happened to notice it.
+          timestamp: after.timestamp || null,
+          observedAt: new Date().toISOString(),
         });
         return;
       }
@@ -568,7 +664,7 @@
         (before.awayScore !== after.awayScore) || (before.homeScore !== after.homeScore);
       if (softEdit) {
         irregularities.push({
-          id: String(next.gamePk) + ':' + key + ':edit',
+          id: String(next.gamePk) + ':' + key + ':edit:' + (after.eventType || '?'),
           gamePk: next.gamePk,
           awayAbbr: next.awayAbbr,
           homeAbbr: next.homeAbbr,
@@ -577,7 +673,8 @@
           label: 'Payload edit without reclassification',
           detail: 'Description/RBI/score changed with no change to the official ' +
             'classification (' + (before.eventType || '?') + '). Not corrected or hidden.',
-          timestamp: new Date().toISOString(),
+          timestamp: after.timestamp || null,
+          observedAt: new Date().toISOString(),
         });
       }
     });
@@ -585,7 +682,7 @@
     Object.keys(prev.plays).forEach(function (key) {
       if (next.plays[key]) return;
       irregularities.push({
-        id: String(next.gamePk) + ':' + key + ':gone',
+        id: String(next.gamePk) + ':' + key + ':gone:' + (prev.plays[key].timestamp || ''),
         gamePk: next.gamePk,
         awayAbbr: next.awayAbbr,
         homeAbbr: next.homeAbbr,
@@ -593,7 +690,8 @@
         category: 'irregularity',
         label: 'Play disappeared from payload',
         detail: 'Play ' + key + ' was present in the previous poll and is absent now.',
-        timestamp: new Date().toISOString(),
+        timestamp: prev.plays[key].timestamp || null,
+        observedAt: new Date().toISOString(),
       });
     });
 
@@ -604,7 +702,7 @@
    * Compare two counter snapshots. A used-counter moving backwards is an
    * irregularity: it is flagged, never corrected.
    */
-  function diffCounters(prev, next) {
+  function diffCounters(prev, next, gamePk) {
     var out = [];
     if (!prev || !next || !prev.available || !next.available) return out;
     ['mgr', 'abs'].forEach(function (kind) {
@@ -616,10 +714,13 @@
         var bUsed = typeof b.used === 'number' ? b.used : b.usedSuccessful;
         if (typeof aUsed === 'number' && typeof bUsed === 'number' && bUsed < aUsed) {
           out.push({
+            id: (gamePk === undefined || gamePk === null ? '' : String(gamePk) + ':') +
+              'counter:' + kind + ':' + side + ':' + aUsed + '>' + bUsed,
             category: 'irregularity',
             label: 'Challenge counter moved backwards',
             detail: kind.toUpperCase() + ' ' + side + ' used counter went from ' + aUsed +
               ' to ' + bUsed + ' between polls. Reported as-is.',
+            observedAt: new Date().toISOString(),
           });
         }
       });
@@ -635,6 +736,9 @@
     categoryFromStatus: categoryFromStatus,
     classifyReview: classifyReview,
     outcomeText: outcomeText,
+    eventTimeOf: eventTimeOf,
+    scoreUnknown: scoreUnknown,
+    gameStateOf: gameStateOf,
     counterSnapshot: counterSnapshot,
     counterLine: counterLine,
     countersSummary: countersSummary,

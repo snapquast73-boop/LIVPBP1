@@ -47,9 +47,12 @@
       seen[row.id] = true;
       deduped.push(row);
     });
-    deduped.sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    // One shared comparator (assets/js/ui.js) so the stored order is the same
+    // order the pages render: event time, then observation time, then id. A
+    // plain string sort let rows with no timestamp fall to the bottom and
+    // re-appear at the top on the next merge, which is what made the feed
+    // jump around.
+    deduped.sort(UI.compareEvents);
     return {
       v: 1,
       date: dateStr,
@@ -112,13 +115,21 @@
     var byId = {};
     base.entries.concat(incoming.entries).forEach(function (row) {
       var prev = byId[row.id];
-      if (!prev || String(row.timestamp || '') >= String(prev.timestamp || '')) byId[row.id] = row;
+      if (!prev) { byId[row.id] = row; return; }
+      // Same id = same event. Keep the newer *observation* of it (the copy
+      // carrying the latest outcome), but never let a copy that lost the
+      // official event time replace one that still has it.
+      var newer = String(row.observedAt || '') >= String(prev.observedAt || '');
+      if (!newer) return;
+      if (!row.timestamp && prev.timestamp) {
+        byId[row.id] = Object.assign({}, row, { timestamp: prev.timestamp });
+      } else {
+        byId[row.id] = row;
+      }
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(function (x, y) {
-      return String(y.timestamp || '').localeCompare(String(x.timestamp || ''));
-    });
+    merged.entries.sort(UI.compareEvents);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;
