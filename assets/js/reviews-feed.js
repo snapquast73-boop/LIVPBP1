@@ -17,7 +17,9 @@
 (function (global) {
   'use strict';
 
-  var LIVE_SCAN_MS = 20000;
+  // Scan live games every 10 seconds. This is client polling cadence, not an
+  // MLB delivery/SLA guarantee; 429 responses still pause requests per api.js.
+  var LIVE_SCAN_MS = 10000;
   var IDLE_SCAN_MS = 60000;
   var SOUND_COOLDOWN_MS = 2500;
 
@@ -363,7 +365,9 @@
     fresh.forEach(function (row) { seenIds[row.id] = true; });
 
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'abs' && row.category !== 'scoring_change' &&
+      // Sound covers the alert categories (including ABS challenges), but the
+      // official-scoring log and data-quality notes remain deliberately quiet.
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
         row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
@@ -419,6 +423,25 @@
     }));
   }
 
+  function eventSortValue(row) {
+    if (!row || (row.timestampSource !== 'about.endTime' &&
+      row.timestampSource !== 'about.startTime')) return null;
+    var eventTime = row.timestamp ? Date.parse(row.timestamp) : NaN;
+    return Number.isFinite(eventTime) ? eventTime : null;
+  }
+
+  function newestEventFirst(a, b) {
+    var at = eventSortValue(a);
+    var bt = eventSortValue(b);
+    if (at !== bt) {
+      if (at === null) return 1;
+      if (bt === null) return -1;
+      return bt - at;
+    }
+    // Keep equal-second records in a stable order through refreshes and rescans.
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
   function renderAll() {
     renderStats();
     renderTabs();
@@ -434,12 +457,16 @@
     if (!el) return;
     var entries = allEntries().filter(function (e) { return e.category !== 'irregularity'; });
     var nonAbs = entries.filter(function (e) {
-      return e.category !== 'abs' && e.category !== 'scoring_change';
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending';
     });
     var abs = entries.filter(function (e) { return e.category === 'abs'; });
-    var active = entries.filter(function (e) { return e.inProgress; });
+    var active = entries.filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    });
     var risk = entries.filter(function (e) { return e.runsAtRisk > 0; });
     var changes = entries.filter(function (e) { return e.category === 'scoring_change'; });
+    var pending = entries.filter(function (e) { return e.category === 'os_pending'; });
     var flagged = allEntries().filter(function (e) { return e.category === 'irregularity'; });
 
     var boxes = [
@@ -447,6 +474,7 @@
       ['ABS Challenges', abs.length],
       ['Under Review', active.length],
       ['Runs at Risk', risk.length],
+      ['Official Scoring Pending', pending.length],
       ['✏️ Scoring Changes', changes.length],
       ['Flagged', flagged.length],
     ];
@@ -470,7 +498,7 @@
     { id: 'boundary', label: 'Boundary Calls' },
     { id: 'active', label: 'Under Review' },
     { id: 'risk', label: '⚠️ Runs at Risk' },
-    { id: 'scoring_change', label: '✏️ Scoring Changes' },
+    { id: 'official_scoring', label: 'Official Scoring' },
     { id: 'irregularity', label: 'Flagged' },
   ];
 
@@ -493,7 +521,9 @@
   function renderActiveStrip() {
     var el = document.getElementById('active-strip');
     if (!el) return;
-    var active = allEntries().filter(function (e) { return e.inProgress; });
+    var active = allEntries().filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    }).sort(newestEventFirst);
     if (!active.length) {
       el.innerHTML = '';
       return;
@@ -532,41 +562,56 @@
       }).join(' | ') + '</div>';
   }
 
+  function hasScore(score) {
+    return !!score && (typeof score.away === 'number' || typeof score.home === 'number');
+  }
+
   function fmtScore(score) {
-    if (!score || (score.away === null && score.home === null)) return '—';
-    return (score.away === null ? '—' : score.away) + '–' + (score.home === null ? '—' : score.home);
+    if (!hasScore(score)) return '—';
+    return (typeof score.away === 'number' ? score.away : '—') + '–' +
+      (typeof score.home === 'number' ? score.home : '—');
   }
 
   function matchesTab(e) {
     if (currentTab === 'all') {
-      // Uploaded README, verbatim: "**All** (every category except ABS pitch
-      // challenges …)"; ABS has its own tab and its own counter. Session 9a7095ef
-      // flagged PR #27 for deviating from that text — the deviation was reverted,
-      // see COORDINATION.md. Data-quality notes stay on the "Flagged" tab.
-      return e.category !== 'abs' && e.category !== 'irregularity';
+      // ABS, official-scoring records, and data-quality notes each have their
+      // own section; keep the main alert stream focused on review/challenge rows.
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending' && e.category !== 'irregularity';
     }
-    if (currentTab === 'active') return e.inProgress === true;
-    if (currentTab === 'risk') return e.runsAtRisk > 0;
+    if (currentTab === 'official_scoring') {
+      return e.category === 'os_pending' || e.category === 'scoring_change';
+    }
+    if (currentTab === 'active') return e.inProgress === true &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
+    if (currentTab === 'risk') return e.runsAtRisk > 0 &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
     if (currentTab === 'irregularity') return e.category === 'irregularity';
     return e.category === currentTab;
   }
 
   function trackerHtml(e) {
     if (e.category === 'scoring_change') {
-      return '<div class="tracker">' +
+      var changeRows = [
         '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
-          UI.esc(e.from && e.from.event) + '</span></div>' +
+          UI.esc(e.from && e.from.event) + '</span></div>',
         '<div class="tracker-row"><span class="stat-lbl">Final ruling</span><span>' +
-          UI.esc(e.to && e.to.event) + '</span></div>' +
-        '<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
-          UI.esc(fmtScore(e.scoreActual)) + '</span></div>' +
-        '</div>';
+          UI.esc(e.to && e.to.event) + '</span></div>',
+      ];
+      if (hasScore(e.scoreActual)) {
+        changeRows.push('<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
+          UI.esc(fmtScore(e.scoreActual)) + '</span></div>');
+      }
+      return '<div class="tracker">' + changeRows.join('') + '</div>';
     }
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
-    var rows = ['<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-      UI.esc(fmtScore(e.scoreBefore)) + '</span></div>'];
+    var rows = [];
+    if (hasScore(e.scoreBefore)) {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
+        UI.esc(fmtScore(e.scoreBefore)) + '</span></div>');
+    }
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -574,11 +619,11 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span>' +
         '<span class="muted">score impact pending</span></div>');
     }
-    if (e.scoreActual && (e.scoreActual.away !== null || e.scoreActual.home !== null)) {
+    if (hasScore(e.scoreActual)) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
         UI.esc(fmtScore(e.scoreActual)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
   function entryHtml(e) {
@@ -586,7 +631,6 @@
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    if (e.reviewType) bits.push('code ' + e.reviewType);
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
@@ -605,11 +649,14 @@
           UI.esc(e.outcome || e.label || '') + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(e.description || e.reason || '') + '</div>' +
+      (e.timestamp && e.timestampSource
+        ? '<div class="muted small">Event time: ' + UI.esc(e.timestamp) + '</div>' : '') +
       (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
       trackerHtml(e) +
       (e.counterLine ? '<div class="counter-line">' + UI.esc(e.counterLine) + '</div>' : '') +
       (e.countersSummary ? '<div class="muted small">' + UI.esc(e.countersSummary) + '</div>' : '') +
-      (e.note ? '<div class="muted small">' + UI.esc(e.note) + '</div>' : '') +
+      (e.note && e.category !== 'scoring_change'
+        ? '<div class="muted small">' + UI.esc(e.note) + '</div>' : '') +
       (e.gamePk ? '<div class="muted small"><a href="game.html?gamePk=' +
         encodeURIComponent(e.gamePk) + '">Open Game →</a>' +
         ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
@@ -620,9 +667,7 @@
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    var rows = allEntries().filter(matchesTab).sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;

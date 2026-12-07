@@ -210,6 +210,12 @@ await run('game page Challenges & Reviews tab shows tracker and counters', async
   const doc = page.win.document;
   const reviews = doc.getElementById('reviews-wrap').textContent;
   assert.match(reviews, /Before review/);
+  assert.match(reviews, /Event time: 2026-06-01T23:56:00.000Z/);
+  const reviewCards = [...doc.querySelectorAll('#reviews-wrap .feed-card')];
+  const firstPlayReview = reviewCards.find((card) => /ABS Challenge/.test(card.textContent));
+  assert.ok(firstPlayReview, 'first-play ABS review card is present');
+  assert.doesNotMatch(firstPlayReview.textContent, /Before review/,
+    'unknown before-review score must be omitted rather than shown as a placeholder or inferred zero');
   assert.match(reviews, /Possible after/);
   assert.match(reviews, /Actual after/);
   assert.match(reviews, /ABS challenge left now/);
@@ -231,8 +237,15 @@ await run('replay feed renders rows, stats, active strip and risk banner', async
   assert.match(doc.getElementById('banner').textContent, /Runs at risk/);
   const feedText = doc.getElementById('feed-list').textContent;
   assert.match(feedText, /COL @ LAA/);
+  assert.match(feedText, /Event time: 2026-06-01T23:56:00.000Z/);
   assert.match(feedText, /Before review/);
   assert.match(feedText, /Challenges left/);
+  const scoringTab = [...doc.querySelectorAll('#feed-tabs .tab-btn')]
+    .find((button) => button.dataset.tab === 'official_scoring');
+  assert.ok(scoringTab, 'official-scoring events have their own section tab');
+  scoringTab.dispatchEvent(new page.win.Event('click', { bubbles: true }));
+  assert.match(doc.getElementById('feed-list').textContent, /No matching/,
+    'the dedicated section stays separate when the scan has no official-scoring records');
   const storedKey = 'livpbp_feed_log_2026-06-01';
   const storedRaw = page.win.localStorage.getItem(storedKey);
   assert.ok(storedRaw, 'feed log must be persisted to localStorage');

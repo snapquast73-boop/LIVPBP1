@@ -92,6 +92,12 @@
             <td><a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB Scoring Changes Log</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a></td>
           </tr>
           <tr>
+            <td>Second-by-second full-game state capture and independent archival</td>
+            <td></td>
+            <td><strong>NOT IMPLEMENTED / UNVERIFIED</strong> — This static-page observer polls the Replay Feed every <code>10 s</code> during live games, pauses while the page is hidden, and keeps up to <code>7</code> dates / <code>500</code> rows per date in browser storage. It does not establish a central, per-second, all-games archive or guarantee that every upstream state change was observed. No official push/SLA or historical per-second endpoint is verified here; do not treat this log as an exhaustive record.</td>
+            <td><a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live game feed (822974)</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="docs/api-compliance.md">Implemented polling limits</a></td>
+          </tr>
+          <tr>
             <td>Official manager &amp; ABS challenge counters (<code>2024-10-30</code> &amp; <code>2026-06-01</code>)</td>
             <td><code>775296</code>: away <code>0/2</code>, home <code>1/1</code>; <code>824027</code>: mgr away <code>0/1</code>, home <code>1/0</code>, ABS away <code>2/2/0</code>, home <code>1/1/1</code>; <code>822974</code>: mgr <code>0/1</code> &amp; <code>0/1</code>, ABS away <code>2/1/1</code>, home <code>2/2/0</code></td>
             <td><strong>Verified</strong> — Read verbatim from <code>gameData.review</code> and <code>gameData.absChallenges</code>; omitted (never zero-filled) when absent (e.g., pre-ABS 2024 games have no <code>absChallenges</code>).</td>
@@ -200,11 +206,14 @@
         estimate, never an official MLB projection.
       </li>
       <li>
-        <strong>Polling cadences vs. inherited prose.</strong> Live modules poll
-        at conservative intervals (<code>10 s</code> scoreboard,
-        <code>5 s</code> review watcher, <code>3–4 s</code> active game / replay
-        feed, paused when hidden) rather than sub-second intervals — see
-        <a href="docs/api-compliance.md">API Compliance</a>.
+        <strong>Client polling is not an upstream latency guarantee.</strong>
+        The Replay Feed polls every <code>10 s</code> while a scheduled game is
+        live (<code>60 s</code> otherwise); the page pauses polling while hidden
+        and backs off after HTTP 429. These intervals describe client requests,
+        not MLB publication latency or an SLA, so sub-second capture and the
+        "fastest feed" cannot be verified. See
+        <a href="docs/api-compliance.md">API Compliance</a> and manually inspect
+        the official <a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live feed (822974)</a>.
       </li>
       <li>
         <strong>Team logo and headshot CDNs.</strong> Images from
