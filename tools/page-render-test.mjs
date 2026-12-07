@@ -87,7 +87,7 @@ function waitFor(fn, timeoutMs) {
   });
 }
 
-async function renderPage(pageFile, { query, until }) {
+async function renderPage(pageFile, { query, until, beforeScripts }) {
   const htmlPath = path.join(REPO_ROOT, pageFile);
   const html = fs.readFileSync(htmlPath, 'utf8');
   const calls = [];
@@ -103,6 +103,7 @@ async function renderPage(pageFile, { query, until }) {
   win.addEventListener('error', (ev) => errors.push('window error: ' + (ev.message || ev.type)));
   const origError = win.console.error;
   win.console.error = (...args) => { errors.push('console.error: ' + args.map(String).join(' ')); };
+  if (beforeScripts) beforeScripts(win);
   const scripts = Array.from(win.document.querySelectorAll('script[src]'))
     .map((s) => s.getAttribute('src'));
   for (const src of scripts) {
@@ -273,6 +274,82 @@ await run('replay feed tab filters isolate ABS rows', async () => {
   absBtn.dispatchEvent(new page.win.Event('click', { bubbles: true }));
   assert.match(doc.getElementById('feed-list').textContent, /ABS Challenge/,
     'the ABS tab shows the ABS rows');
+  page.win.close();
+});
+
+await run('fast review sweep asks the lean status endpoint, then pulls the reviewed feed', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  // The 3 s fast-path sweep runs on its own timer; wait for it without touching
+  // the full scan's cadence.
+  // The first full scan already fetches 822974's feed, so wait for the fast
+  // path's own status-only request before reading the call order.
+  await waitFor(() => page.calls.some((u) => /\/api\/v1\/schedule/.test(u) &&
+    /statusCode/.test(u) && !/hydrate=/.test(u)), 9000);
+  const sweepStatus = page.calls.findIndex((u) => /\/api\/v1\/schedule/.test(u) &&
+    /statusCode/.test(u) && !/hydrate=/.test(u));
+  assert.ok(sweepStatus >= 0, 'a projected status-only schedule request must be issued');
+  const sweepFeed = page.calls.findIndex((u, i) => i > sweepStatus &&
+    /\/game\/822974\/feed\/live/.test(u));
+  assert.ok(sweepFeed > sweepStatus,
+    'the reviewed game\'s feed is fetched again once the status request reports its review');
+  assert.ok(/fields=/.test(page.calls[sweepFeed]), 'the sweep feed request stays projected');
+  assert.deepEqual(page.errors.filter((e) => !/feed-log|static hosting/i.test(e)), []);
+  page.win.close();
+});
+
+await run('the sound test button plays the raindrop without turning the alert on', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const win = page.win;
+  const played = [];
+  class FakeCtx {
+    constructor() { this.currentTime = 0; this.sampleRate = 8000; this.state = 'running'; this.destination = {}; }
+    resume() { this.state = 'running'; }
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect: (n) => n }; }
+    createOscillator() {
+      played.push('osc');
+      return { type: 'sine', frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {}, value: 0 }, connect: (n) => n, start() {}, stop() {} };
+    }
+    createBuffer(channels, frames) { return { getChannelData: () => new Float32Array(frames) }; }
+    createBufferSource() { played.push('noise'); return { buffer: null, loop: false, connect: (n) => n, start() {}, stop() {} }; }
+    createBiquadFilter() { return { type: 'lowpass', frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, Q: { setValueAtTime() {} }, connect: (n) => n }; }
+  }
+  win.AudioContext = FakeCtx;
+  const btn = win.document.getElementById('sound-test-btn');
+  assert.ok(btn, 'the Test sound button must exist');
+  btn.dispatchEvent(new win.Event('click', { bubbles: true }));
+  assert.ok(played.includes('osc') && played.includes('noise'),
+    'the Test button must schedule the rain-drop (drops + noise wash)');
+  assert.equal(win.localStorage.getItem('livpbp_sound'), null,
+    'testing the sound must not switch the alert sound on');
+  page.win.close();
+});
+
+await run('the Official Scoring log survives a refresh from its own key, alert feed corrupt', async () => {
+  const record = {
+    id: '824027:0:sc', category: 'scoring_change', label: 'Scoring change', gamePk: 824027,
+    awayAbbr: 'COL', homeAbbr: 'LAA', inning: 4, halfInning: 'top',
+    from: { event: 'Single' }, to: { event: 'Error' },
+    timestamp: '2026-06-01T22:40:00.000Z', timestampSource: 'about.endTime',
+    observedAt: '2026-06-01T22:41:00.000Z',
+  };
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    beforeScripts: (win) => {
+      win.localStorage.setItem('livpbp_official_scoring_2026-06-01', JSON.stringify([record]));
+      win.localStorage.setItem('livpbp_feed_log_2026-06-01', '{corrupt');
+    },
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const text = page.win.document.getElementById('scoring-log-list').textContent;
+  assert.match(text, /Single/, 'the stored scoring change is still listed after the refresh');
+  assert.match(text, /Error/);
+  assert.ok(text.includes('Jun 1, 2026') || text.includes('2026'), 'its official event time is shown');
   page.win.close();
 });
 

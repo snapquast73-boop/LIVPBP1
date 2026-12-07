@@ -179,4 +179,50 @@ check('snapshots from one game do not collide with another game', () => {
   assert.equal(diff.changes.length, 0);
 });
 
+check('the Official Scoring log persists on its own key, separate from the alert feed', () => {
+  const pending = row('824027:1:os', '2026-06-01T23:56:00.000Z', {
+    category: 'os_pending', label: 'Official Scorer Ruling Pending',
+    reason: 'Official Scorer Ruling Pending', gamePk: 824027,
+  });
+  const change = row('824027:0:sc', '2026-06-01T23:10:00.000Z', {
+    category: 'scoring_change', label: 'Scoring change', gamePk: 824027,
+  });
+  const alert = row('824027:1:chal', '2026-06-01T23:40:00.000Z');
+  FeedLog.saveScoring('2026-06-01', [pending, change, alert]);
+  assert.notEqual(FeedLog.SCORING_PREFIX, FeedLog.PREFIX,
+    'scoring log must not share the alert feed key');
+  const stored = ctx.localStorage.getItem(FeedLog.SCORING_PREFIX + '2026-06-01');
+  assert.ok(stored, 'scoring rows are written to their own key');
+  const back = FeedLog.readScoring('2026-06-01');
+  assert.deepEqual(back.map((r) => r.id).sort(), [pending.id, change.id].sort(),
+    'only scoring records are kept, and the alert row is not copied into the log');
+  assert.ok(!back.some((r) => r.id === alert.id));
+});
+
+check('clearing or corrupting the alert feed cannot empty the Official Scoring log', () => {
+  ctx.localStorage.removeItem(FeedLog.PREFIX + '2026-06-01');
+  ctx.localStorage.setItem(FeedLog.PREFIX + '2026-06-01', '{not json');
+  assert.equal(FeedLog.loadDate('2026-06-01').entries.length, 0,
+    'alert feed is empty after the key is corrupted');
+  assert.equal(FeedLog.readScoring('2026-06-01').length, 2,
+    'the two scoring records are still there');
+});
+
+check('a corrupt scoring key degrades to an empty log instead of throwing', () => {
+  ctx.localStorage.setItem(FeedLog.SCORING_PREFIX + '2026-06-02', '["nope", 7, null]');
+  assert.deepEqual(FeedLog.readScoring('2026-06-02'), []);
+});
+
+check('unknown event time is preserved as unknown, never re-stamped from fetch time', () => {
+  const undated = {
+    id: '824027:status:U1:9:top', category: 'os_pending', label: 'Official Scorer Ruling Pending',
+    timestamp: null, timestampSource: null, observedAt: '2026-06-01T23:59:58.000Z', gamePk: 824027,
+  };
+  FeedLog.saveScoring('2026-06-03', [undated]);
+  const back = FeedLog.readScoring('2026-06-03')[0];
+  assert.equal(back.timestamp, null);
+  assert.equal(back.timestampSource, null);
+  assert.equal(back.observedAt, undated.observedAt, 'retrieval time stays in observedAt only');
+});
+
 console.log('\nreviews-feed-test: ' + passed + ' checks passed');

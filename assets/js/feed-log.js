@@ -17,6 +17,13 @@
   'use strict';
 
   var PREFIX = 'livpbp_feed_log_';
+  // The Official Scoring log has its own key on purpose: it must survive a
+  // refresh even if the alert feed's envelope is dropped as malformed, cleared by
+  // the row cap, or pruned with an old date. Keeping it separate is what makes
+  // "a problem in the alert path cannot lose a logged ruling" true.
+  var SCORING_PREFIX = 'livpbp_official_scoring_';
+  var MAX_SCORING_ROWS = 600;
+  var MAX_SCORING_DATES = 30;
   var MAX_DATES = 7;
   var MAX_ROWS = 500;
   var SAVE_COALESCE_MS = 1000;
@@ -129,6 +136,86 @@
       keys.slice(MAX_DATES).forEach(function (k) { localStorage.removeItem(k); });
     } catch (err) {
       console.warn('FeedLog: prune failed', err);
+    }
+  }
+
+  /* --------------------------------------------- official scoring log */
+
+  function isScoringRow(row) {
+    return !!(row && (row.category === 'os_pending' || row.category === 'scoring_change'));
+  }
+
+  /**
+   * Read a date's Official Scoring rows from their own storage key. Values are
+   * the observed payload's; duplicates collapse by id keeping the newest
+   * observation, and a row whose official event time is unknown keeps it unknown
+   * (it is never re-stamped with a fetch time).
+   */
+  function readScoring(dateStr) {
+    try {
+      var raw = localStorage.getItem(SCORING_PREFIX + dateStr);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        console.warn('FeedLog: malformed official scoring log for', dateStr, '— dropped');
+        return [];
+      }
+      var byId = {};
+      parsed.forEach(function (row) {
+        if (!row || typeof row !== 'object' || typeof row.id !== 'string') return;
+        if (!isScoringRow(row)) return;
+        var previous = byId[row.id];
+        if (!previous || String(row.observedAt || '') >= String(previous.observedAt || '')) {
+          byId[row.id] = row;
+        }
+      });
+      return Object.keys(byId).map(function (id) { return byId[id]; });
+    } catch (err) {
+      console.warn('FeedLog: failed to read official scoring log for', dateStr, err);
+      return [];
+    }
+  }
+
+  /** Merge new official scoring rows into a date's log and persist them. */
+  function saveScoring(dateStr, rows) {
+    var byId = {};
+    readScoring(dateStr).concat(Array.isArray(rows) ? rows : []).forEach(function (row) {
+      if (!row || typeof row.id !== 'string' || !isScoringRow(row)) return;
+      var previous = byId[row.id];
+      if (!previous || String(row.observedAt || '') >= String(previous.observedAt || '')) {
+        byId[row.id] = row;
+      }
+    });
+    var merged = Object.keys(byId).map(function (id) { return byId[id]; });
+    merged.sort(function (a, b) {
+      var at = a.timestamp || '';
+      var bt = b.timestamp || '';
+      if (at && !bt) return -1;
+      if (!at && bt) return 1;
+      if (at !== bt) return at < bt ? 1 : -1;
+      return String(b.id).localeCompare(String(a.id));
+    });
+    merged = merged.slice(0, MAX_SCORING_ROWS);
+    try {
+      localStorage.setItem(SCORING_PREFIX + dateStr, JSON.stringify(merged));
+      pruneScoringDates();
+    } catch (err) {
+      console.warn('FeedLog: failed to save official scoring log for', dateStr, err);
+    }
+    return merged;
+  }
+
+  function pruneScoringDates() {
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i += 1) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(SCORING_PREFIX) === 0) keys.push(k);
+      }
+      keys.sort().reverse();
+      keys.slice(MAX_SCORING_DATES).forEach(function (k) { localStorage.removeItem(k); });
+    } catch (err) {
+      console.warn('FeedLog: official scoring prune failed', err);
     }
   }
 
@@ -269,6 +356,10 @@
 
   global.FeedLog = {
     loadDate: loadDate,
+    readScoring: readScoring,
+    saveScoring: saveScoring,
+    isScoringRow: isScoringRow,
+    SCORING_PREFIX: SCORING_PREFIX,
     saveDate: saveDate,
     mergeLogs: mergeLogs,
     normalize: normalize,

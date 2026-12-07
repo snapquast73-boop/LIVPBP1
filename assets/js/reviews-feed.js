@@ -22,6 +22,13 @@
   var LIVE_SCAN_MS = 5000;
   var IDLE_SCAN_MS = 60000;
   var SOUND_COOLDOWN_MS = 2500;
+  // Latency path. A lean status-only request for the whole slate; the moment the
+  // official status code says a review is under way on any game, that game's
+  // feed is fetched immediately instead of waiting for the next full scan. This
+  // is a polling target for this browser, not an MLB delivery SLA: the API's
+  // HTTP 429 quiet window always overrides it, and how fast MLB publishes a
+  // ruling is not something this page can measure or promise.
+  var REVIEW_SWEEP_MS = 3000;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
   // returns `"reviewDetails": {}` — the object arrives empty and every row collapses
@@ -58,11 +65,17 @@
   var scoringLogTab = 'all';
   var scanning = false;
   var latestScan = 0;
+  var latestSweep = 0;
+  var sweeping = false;
+  var sweepTimer = null;
+  var sweepLive = false;
+  var sweptStatus = {};
   var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
   var lastChimeAt = 0;
   var seenEntries = {};
   var audioCtx = null;
+  var noiseBuffer = null;
   var registryReady = Promise.resolve();
 
   function init() {
@@ -103,6 +116,7 @@
 
   function stopTimers() {
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+    if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
     if (ticker) { clearInterval(ticker); ticker = null; }
   }
 
@@ -165,7 +179,9 @@
       soundBtn.addEventListener('click', function () {
         soundOn = !soundOn;
         localStorage.setItem('livpbp_sound', soundOn ? '1' : '0');
-        if (soundOn) chime(true); // user gesture: preview and unlock the audio context
+        // Turning it on plays one rain-drop so you can hear what you enabled;
+        // the gesture also unlocks the audio context for later alerts.
+        if (soundOn) chime(true);
         paintButtons();
       });
     }
@@ -180,52 +196,115 @@
         paintButtons();
       });
     }
+    var testBtn = document.getElementById('sound-test-btn');
+    if (testBtn) {
+      // Plays the alert exactly as a new event would, whether or not the sound is
+      // currently switched on: that is how you check it works and that the browser
+      // allows this page to play audio.
+      testBtn.addEventListener('click', function () { chime(true); });
+    }
     if (refreshBtn) refreshBtn.addEventListener('click', function () { scan(); });
   }
 
   /* ---------------------------------------------------------------- sound */
 
-  /** A soft three-second rain-drop chime made with WebAudio, no audio asset. */
+  /**
+   * The alert sound: a soft rain-drop, about three seconds, built from WebAudio
+   * only — no audio asset is downloaded and no request leaves the page.
+   *
+   * A short band-passed noise "tick" is the drop landing, a falling sine "plink"
+   * is the bead of water, and a low-passed noise wash underneath reads as rain
+   * rather than a beep. Peak gain stays under 0.12 and nothing is above ~2.4 kHz,
+   * so it can play all day for a season without becoming tiring.
+   *
+   * `forcePreview` ignores the on/off switch and the cooldown, so the Test button
+   * can always demonstrate the sound. Returns true when audio was scheduled.
+   */
   function chime(forcePreview) {
-    if (!soundOn) return;
+    if (!soundOn && !forcePreview) return false;
     var now = Date.now();
-    if (!forcePreview && now - lastChimeAt < SOUND_COOLDOWN_MS) return;
+    if (!forcePreview && now - lastChimeAt < SOUND_COOLDOWN_MS) return false;
     lastChimeAt = now;
     try {
       var Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
+      if (!Ctx) return false;
       if (!audioCtx) audioCtx = new Ctx();
       if (audioCtx.state === 'suspended') audioCtx.resume();
       var ctx = audioCtx;
-      var start = ctx.currentTime;
-      [0, 0.32, 0.68].forEach(function (offset, i) {
+      var start = ctx.currentTime + 0.02;
+      var duration = 3;
+      var master = ctx.createGain();
+      master.gain.setValueAtTime(0.9, start);
+      master.connect(ctx.destination);
+
+      // One 1.5 s noise buffer, generated once and reused by every drop.
+      if (!noiseBuffer) {
+        var frames = Math.floor(ctx.sampleRate * 1.5);
+        noiseBuffer = ctx.createBuffer(1, frames, ctx.sampleRate);
+        var data = noiseBuffer.getChannelData(0);
+        for (var i = 0; i < frames; i += 1) {
+          data[i] = (Math.random() * 2 - 1) * (1 - i / frames);
+        }
+      }
+
+      function dropNoise(at, gainPeak, freq) {
+        var src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        var bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(freq, at);
+        bp.frequency.exponentialRampToValueAtTime(freq * 0.55, at + 0.28);
+        bp.Q.setValueAtTime(1.1, at);
+        var g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(gainPeak, at + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + 0.34);
+        src.connect(bp).connect(g).connect(master);
+        src.start(at);
+        src.stop(at + 0.4);
+      }
+
+      function plink(at, gainPeak, fromHz, toHz) {
         var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
+        var g = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(1046 - i * 92, start + offset);
-        osc.frequency.exponentialRampToValueAtTime(740 - i * 48, start + offset + 0.3);
-        gain.gain.setValueAtTime(0.0001, start + offset);
-        gain.gain.exponentialRampToValueAtTime(0.045, start + offset + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.85);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(start + offset);
-        osc.stop(start + offset + 0.9);
-      });
-      [659.25, 880].forEach(function (freq, i) {
-        var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        var at = start + 1.05 + i * 0.25;
-        gain.gain.setValueAtTime(0.0001, at);
-        gain.gain.exponentialRampToValueAtTime(0.055, at + 0.08);
-        gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.75);
-        osc.connect(gain).connect(ctx.destination);
+        osc.frequency.setValueAtTime(fromHz, at);
+        osc.frequency.exponentialRampToValueAtTime(toHz, at + 0.30);
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(gainPeak, at + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + 0.45);
+        osc.connect(g).connect(master);
         osc.start(at);
-        osc.stop(at + 1.8);
-      });
+        osc.stop(at + 0.5);
+      }
+
+      // Three drops spread across the three seconds, each softer than the last.
+      dropNoise(start + 0.00, 0.055, 1500);
+      plink(start + 0.01, 0.075, 620, 300);
+      dropNoise(start + 0.85, 0.042, 1250);
+      plink(start + 0.86, 0.055, 520, 260);
+      dropNoise(start + 1.75, 0.030, 1050);
+      plink(start + 1.76, 0.038, 430, 215);
+
+      // The rain wash under the drops.
+      var washSrc = ctx.createBufferSource();
+      washSrc.buffer = noiseBuffer;
+      washSrc.loop = true;
+      var lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(900, start);
+      var wash = ctx.createGain();
+      wash.gain.setValueAtTime(0.0001, start);
+      wash.gain.exponentialRampToValueAtTime(0.018, start + 0.5);
+      wash.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      washSrc.connect(lp).connect(wash).connect(master);
+      washSrc.start(start);
+      washSrc.stop(start + duration + 0.1);
+
+      return true;
     } catch (err) {
-      console.warn('ReplayFeed: chime unavailable', err);
+      console.warn('ReplayFeed: alert sound unavailable', err);
+      return false;
     }
   }
 
@@ -255,6 +334,191 @@
       paintCountdown();
     }, 1000);
     scanTimer = setTimeout(scan, delay);
+    // Independent timer: a slow or failed full scan cannot delay the fast path,
+    // and the fast path never claims the full scan's completeness.
+    if (live) sweepTimer = setTimeout(sweepForReviews, REVIEW_SWEEP_MS);
+  }
+
+  /**
+   * Fast path. One projected schedule request for the whole slate (a few KB, no
+   * game feeds). Any game whose official `statusCode` is a review state gets its
+   * feed fetched immediately and folded into the feed, so a challenge appears
+   * within one sweep interval of MLB publishing the status rather than up to a
+   * full scan later. It only adds observations; it never clears or re-labels the
+   * totals the last full scan established.
+   */
+  function sweepForReviews() {
+    if (sweeping) return;
+    if (document.hidden) return;
+    if (scanning) {
+      sweepTimer = setTimeout(sweepForReviews, REVIEW_SWEEP_MS);
+      return;
+    }
+    if (MLBAPI.quietRemainingMs() > 0) {
+      sweepTimer = setTimeout(sweepForReviews, REVIEW_SWEEP_MS * 4);
+      return;
+    }
+    sweeping = true;
+    var request = (latestSweep += 1);
+    var dateAtSweep = currentDate;
+    MLBAPI.getScheduleStatus(currentDate)
+      .then(function (sched) {
+        if (request !== latestSweep || dateAtSweep !== currentDate) return null;
+        var dates = sched.dates || [];
+        var games = dates.length ? (dates[0].games || []) : [];
+        var liveAny = false;
+        var wanted = [];
+        games.forEach(function (g) {
+          var status = g.status || {};
+          if (status.abstractGameState === 'Live') liveAny = true;
+          var code = status.statusCode;
+          if (!code || !Reviews.isReviewStatus(code)) return;
+          if (sweptStatus[g.gamePk] === code) return; // already fetched for this review
+          wanted.push(g);
+        });
+        sweepLive = liveAny;
+        if (!wanted.length) return null;
+        setStatus('MLB reports a review — fetching ' + wanted.length + ' feed(s) now…');
+        return Promise.all(wanted.map(function (g) {
+          return MLBAPI.getGameLive(g.gamePk, { fields: FEED_FIELDS })
+            .then(function (feed) { return { game: g, feed: feed }; })
+            .catch(function () { return { game: g, feed: null }; });
+        }));
+      })
+      .then(function (fetched) {
+        if (!fetched || !fetched.length) return;
+        if (request !== latestSweep || dateAtSweep !== currentDate) return;
+        ingestSweep(fetched);
+      })
+      .catch(function (err) {
+        console.warn('ReplayFeed: review sweep failed', err);
+      })
+      .then(function () {
+        sweeping = false;
+        if (dateAtSweep === currentDate && (sweepLive || Object.keys(sweptStatus).length)) {
+          sweepTimer = setTimeout(sweepForReviews, REVIEW_SWEEP_MS);
+        }
+      });
+  }
+
+  /**
+   * Fold the fast path's feeds into the feed exactly as a full scan would, for
+   * just those games. A row is built from the schedule status alone when the feed
+   * has not published the matching `reviewDetails` yet, so the challenge is on
+   * screen the second MLB's status says it is under review; the fuller row
+   * replaces it as soon as the feed carries the detail.
+   */
+  function ingestSweep(fetched) {
+    var collected = [];
+    var irregularities = [];
+    fetched.forEach(function (item) {
+      if (!item.feed) return;
+      var feed = item.feed;
+      var game = item.game || {};
+      var gamePk = String((feed.gameData && feed.gameData.game && feed.gameData.game.pk) ||
+        game.gamePk || '');
+      var reviews = Reviews.extractGameReviews(feed);
+      var pending = Reviews.extractPendingRulings(feed);
+      collected = collected.concat(reviews, pending);
+
+      var snap = Reviews.snapshotPlays(feed);
+      var prev = (log.snapshots && log.snapshots[gamePk]) || null;
+      if (prev) {
+        var diff = Reviews.diffSnapshots(prev, snap);
+        collected = collected.concat(diff.changes);
+        irregularities = irregularities.concat(diff.irregularities);
+      }
+      log.snapshots = log.snapshots || {};
+      log.snapshots[gamePk] = snap;
+
+      var code = (game.status && game.status.statusCode) || '';
+      if (!reviews.length && code) {
+        var row = statusRow(game, code, gamePk);
+        if (row) collected.push(row);
+      }
+      if (code) sweptStatus[gamePk] = code;
+    });
+
+    var fresh = collected.filter(function (row) {
+      return row && row.id && !seenEntries[row.id];
+    });
+    collected.forEach(function (row) { if (row && row.id) seenEntries[row.id] = row; });
+    var alertable = fresh.filter(function (row) {
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
+        row.category !== 'irregularity';
+    });
+    if (alertable.length) chime();
+
+    var merged = FeedLog.mergeLogs(log, {
+      v: 1, date: currentDate, entries: collected, snapshots: {}, irregularities: {},
+    });
+    merged.snapshots = log.snapshots;
+    irregularities.forEach(function (row) {
+      if (row && row.id) merged.irregularities[row.id] = row;
+    });
+    merged.savedAt = Date.now();
+    log = FeedLog.saveDate(currentDate, merged);
+    // Written through its own key so the section survives a refresh; wrapped so
+    // a storage failure there can never stop an alert that already fired.
+    try {
+      FeedLog.saveScoring(currentDate, collected.filter(FeedLog.isScoringRow));
+    } catch (err) {
+      console.warn('ReplayFeed: official scoring log unavailable', err);
+    }
+    renderAll();
+    setStatus('⚡ Fast update ' + new Date().toLocaleTimeString() + ' · ' +
+      fresh.length + ' new event(s) from ' + fetched.length + ' reviewed game(s)');
+  }
+
+  /**
+   * A row built from the official schedule status alone, used only when MLB
+   * already reports a review status but the game feed has not published the
+   * matching detail yet. Every field is the official payload's. The event time
+   * is left null on purpose: the play has not been published, so there is no
+   * event time, and the retrieval time is never shown in its place.
+   */
+  function statusRow(game, code, gamePk) {
+    if (!game) return null;
+    var teams = game.teams || {};
+    var away = (teams.away && teams.away.team) || {};
+    var home = (teams.home && teams.home.team) || {};
+    var cls = Reviews.categoryFromStatus(code);
+    var info = Reviews.statusInfo(code);
+    var ls = game.linescore || {};
+    var scores = ls.teams || {};
+    function runs(side) {
+      var t = scores[side] || {};
+      return typeof t.runs === 'number' ? t.runs : null;
+    }
+    var inning = ls.currentInning === undefined ? null : ls.currentInning;
+    var half = ls.inningHalf || '';
+    return {
+      id: gamePk + ':status:' + code + ':' + (inning === null ? '' : inning) + ':' + half,
+      gamePk: Number(gamePk),
+      awayAbbr: away.abbreviation || 'AWY',
+      homeAbbr: home.abbreviation || 'HOM',
+      inning: inning,
+      halfInning: half,
+      atBatIndex: null,
+      category: cls.category,
+      label: cls.label,
+      reviewType: code,
+      reason: (info && info.reason) || (game.status && game.status.reason) || '',
+      description: (info && info.detailedState) ||
+        (game.status && game.status.detailedState) || '',
+      outcome: 'Under Review',
+      inProgress: true,
+      isOverturned: null,
+      runsAtRisk: 0,
+      scoringRunners: [],
+      scoreBefore: { away: runs('away'), home: runs('home') },
+      scoreBeforeObserved: runs('away') !== null || runs('home') !== null,
+      scoreActual: { away: runs('away'), home: runs('home') },
+      possibleAfter: null,
+      timestamp: null,
+      timestampSource: null,
+      observedAt: new Date().toISOString(),
+    };
   }
 
   function paintCountdown() {
@@ -400,6 +664,11 @@
     });
     merged.savedAt = Date.now();
     log = FeedLog.saveDate(currentDate, merged);
+    try {
+      FeedLog.saveScoring(currentDate, collected.filter(FeedLog.isScoringRow));
+    } catch (err) {
+      console.warn('ReplayFeed: official scoring log unavailable', err);
+    }
 
     var scanned = result.scannable.length - unscanned;
     setScanHealth({
@@ -521,12 +790,30 @@
     return UI.esc(detail);
   }
 
+  /**
+   * The Official Scoring section reads its OWN persisted log (its own storage
+   * key), not the replay alert envelope: a cleared, pruned or malformed alert log
+   * cannot empty this section, and this section cannot alter the alert feed.
+   */
+  function scoringEntries() {
+    var stored = FeedLog.readScoring(currentDate);
+    var seen = {};
+    stored.forEach(function (row) { seen[row.id] = true; });
+    allEntries().forEach(function (row) {
+      if (!row || seen[row.id]) return;
+      if (row.category !== 'os_pending' && row.category !== 'scoring_change') return;
+      stored.push(row);
+    });
+    return stored;
+  }
+
   function renderScoringLog() {
     var tabs = document.getElementById('scoring-log-tabs');
     var list = document.getElementById('scoring-log-list');
     if (!tabs || !list) return;
-    var pending = allEntries().filter(function (e) { return e.category === 'os_pending'; });
-    var changes = allEntries().filter(function (e) { return e.category === 'scoring_change'; });
+    var scoring = scoringEntries();
+    var pending = scoring.filter(function (e) { return e.category === 'os_pending'; });
+    var changes = scoring.filter(function (e) { return e.category === 'scoring_change'; });
     var selected = scoringLogTab === 'pending' ? pending
       : (scoringLogTab === 'changes' ? changes : pending.concat(changes));
     var counts = { all: pending.length + changes.length, pending: pending.length, changes: changes.length };
