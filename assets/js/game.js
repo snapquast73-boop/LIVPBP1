@@ -538,15 +538,11 @@
   }
 
   function scoreTracker(entry) {
-    var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
+    // The current snapshot cannot prove that the pre-review score was observed
+    // before the ruling; omit it rather than imply a live-captured baseline.
     var rows = [];
-    if (typeof before.away === 'number' || typeof before.home === 'number') {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc((typeof before.away === 'number' ? before.away : '—') + '–' +
-          (typeof before.home === 'number' ? before.home : '—')) + '</span></div>');
-    }
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -562,6 +558,19 @@
     return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
+  function reviewTimeHtml(entry) {
+    if (!entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<div class="muted small event-time">Event time · <time datetime="' +
+      UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time></div>';
+  }
+
   function reviewCard(entry) {
     var challengeBits = [];
     if (entry.challengerAbbr) {
@@ -575,6 +584,7 @@
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
+    if (typeof entry.outsAfter === 'number') challengeBits.push(entry.outsAfter + ' out(s) after event');
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
@@ -585,9 +595,7 @@
           UI.esc(entry.outcome) + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
-      (entry.timestamp && (entry.timestampSource === 'about.endTime' ||
-        entry.timestampSource === 'about.startTime')
-        ? '<div class="muted small">Event time: ' + UI.esc(entry.timestamp) + '</div>' : '') +
+      reviewTimeHtml(entry) +
       (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
       (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +

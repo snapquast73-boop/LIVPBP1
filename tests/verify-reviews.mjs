@@ -147,6 +147,21 @@ assert.ok(dateLabel.includes(date.slice(0, 4)), `date-label should name ${date},
 // ------------------------------------------------------- official team abbreviations
 const feedCards = [...doc.querySelectorAll('#feed-list article.feed-card')];
 assert.ok(feedCards.length > 0, `no Replay Feed rows rendered for ${date}`);
+const eventTimes = feedCards.map((card) => card.querySelector('time[datetime]')?.dateTime)
+  .filter(Boolean).map((value) => Date.parse(value));
+assert.ok(eventTimes.every((value) => Number.isFinite(value)), 'event times must parse from official timestamps');
+assert.ok(eventTimes.every((value, index) => index === 0 || eventTimes[index - 1] >= value),
+  'Replay Feed cards must be sorted by event time, newest first');
+assert.equal(doc.getElementById('scoring-log-heading')?.textContent.trim(), 'Official Scoring Log');
+assert.equal(doc.querySelectorAll('#scoring-log-tabs [data-scoring-tab]').length, 3,
+  'official scoring records must have independent filters from alert tabs');
+const scoringRows = [...doc.querySelectorAll('#scoring-log-list tbody tr')];
+for (const row of scoringRows) {
+  const link = row.querySelector('a[href^="https://statsapi.mlb.com/api/v1.1/game/"]');
+  assert.ok(link, 'each scoring log row must link to its official MLB feed');
+  const pk = Number(link.getAttribute('href').match(/game\/(\d+)\/feed\/live/)[1]);
+  assert.ok(snapshots.has(pk), `scoring log source game ${pk} must be on the official schedule`);
+}
 for (const card of feedCards) {
   const heading = card.querySelector('strong')?.textContent.trim() ?? '';
   const [awayAbbr, homeAbbr] = heading.split(' @ ');
@@ -246,14 +261,11 @@ const shownReviews = statBoxes.get('Reviews & Challenges');
 const shownAbs = statBoxes.get('ABS Challenges');
 const shownActive = statBoxes.get('Under Review');
 const shownRisk = statBoxes.get('Runs at Risk');
-// The All tab excludes ABS rows by design, so the rendered All-tab rows are the
-// Reviews & Challenges total minus the ABS ones it hides.
+// The alert feed excludes ABS, scorer-pending, scoring-change and irregularity
+// records; its All tab therefore matches the non-ABS review/challenge count.
 const allTabRows = feedCards.length;
-assert.equal(
-  allTabRows,
-  Math.max(shownReviews - shownAbs, shownRisk, shownActive),
-  'All-tab row count must equal the larger of (non-ABS review events, runs-at-risk, under-review)'
-);
+assert.equal(allTabRows, shownReviews,
+  'All-tab alert rows must match the non-ABS review/challenge total');
 
 // ------------------------------------ every row links to its game and its source
 for (const card of feedCards) {
@@ -289,7 +301,7 @@ for (const row of doc.querySelectorAll('.active-row')) {
 const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.dataset.tab);
 assert.deepEqual(
   tabFilters,
-  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'official_scoring', 'irregularity'],
+  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'irregularity'],
   'Replay Feed filter tabs changed'
 );
 assert.equal(

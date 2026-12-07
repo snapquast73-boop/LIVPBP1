@@ -45,6 +45,16 @@ check('normalize drops malformed rows and sorts newest first', () => {
   assert.equal(log.v, 1);
 });
 
+check('legacy retrieval-only rows are not treated as official event times', () => {
+  const legacy = row('legacy', '2026-06-01T14:00:00Z', {
+    observedAt: '2026-06-01T14:00:00Z', timestampSource: null,
+  });
+  const current = row('current', '2026-06-01T12:00:00Z');
+  const log = FeedLog.normalize({ v: 1, date: '2026-06-01', entries: [legacy, current] }, '2026-06-01');
+  assert.equal(log.entries[0].id, 'current');
+  assert.equal(log.entries[1].id, 'legacy');
+});
+
 check('event time, not retrieval time, controls feed order', () => {
   const log = FeedLog.normalize({
     v: 1, date: '2026-06-01',
@@ -139,11 +149,12 @@ check('review timestamps use official play time and missing prior score stays un
   assert.equal(unknownTime.timestampSource, null);
 });
 
-check('scoring records are isolated from the ordinary alert feed', () => {
+check('scoring records render in a dedicated persistent log, outside alert filters', () => {
   const source = readFileSync(new URL('../assets/js/reviews-feed.js', import.meta.url), 'utf8');
-  assert.match(source, /currentTab === 'official_scoring'[\s\S]*category === 'os_pending'[\s\S]*category === 'scoring_change'/);
-  assert.match(source, /category !== 'os_pending'[\s\S]*category !== 'irregularity'/);
+  assert.match(source, /function renderScoringLog\(\)/);
   assert.match(source, /currentTab === 'all'[\s\S]*category !== 'scoring_change'[\s\S]*category !== 'os_pending'/);
+  assert.doesNotMatch(source, /id: 'official_scoring'/);
+  assert.match(source, /scoringLogTab === 'pending'[\s\S]*scoringLogTab === 'changes'/);
 });
 
 check('alert sound includes ABS events but excludes official-scoring records', () => {

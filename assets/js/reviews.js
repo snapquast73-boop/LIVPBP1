@@ -418,7 +418,10 @@
           var events = play.playEvents || [];
           var ev = events[d.playIndex];
           if (ev) {
-            if (ev.count) entry.countAfter = { balls: ev.count.balls, strikes: ev.count.strikes };
+            if (ev.count) {
+              entry.countAfter = { balls: ev.count.balls, strikes: ev.count.strikes };
+              if (typeof ev.count.outs === 'number') entry.outsAfter = ev.count.outs;
+            }
             if (typeof ev.pitchNumber === 'number') {
               entry.pitchCountBefore = Math.max(0, ev.pitchNumber - 1);
               entry.pitchNumber = ev.pitchNumber;

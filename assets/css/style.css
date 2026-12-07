@@ -631,6 +631,41 @@ input[type="date"] {
 .live-dot.stale { background: var(--amber); }
 .pitching-table { margin-top: 10px; }
 
+.scoring-log-panel {
+  margin-top: 18px;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.scoring-log-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+.scoring-log-head h2 { margin: 0; font-size: 18px; }
+.scoring-log-head p { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
+.scoring-log-panel .tabs { margin: 0; }
+.scoring-table-wrap { overflow-x: auto; }
+.scoring-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  text-align: left;
+}
+.scoring-table th, .scoring-table td {
+  padding: 9px 10px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+.scoring-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.scoring-table td:first-child { white-space: nowrap; }
+.scoring-table td:nth-child(4) { min-width: 220px; }
+.scoring-table tr:last-child td { border-bottom: 0; }
+.event-time { font-variant-numeric: tabular-nums; }
+
 @media (max-width: 640px) {
   .atbat { grid-template-columns: 1fr; }
   .forecast-head { grid-template-columns: 1fr; }
