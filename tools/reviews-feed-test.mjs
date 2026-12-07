@@ -59,6 +59,63 @@ check('merge is idempotent and keeps the newest copy of a row', () => {
   assert.equal(again.entries.length, 1);
 });
 
+check('chronology sorts by event time, not the later polling time', () => {
+  const log = FeedLog.normalize({
+    v: 1, date: '2026-06-01', entries: [
+      row('late-play', '2026-06-01T10:01:00Z', {
+        category: 'scoring_change', eventTime: '2026-06-01T10:01:00Z',
+        observedAt: '2026-06-01T10:20:00Z',
+      }),
+      row('earlier-play', '2026-06-01T10:02:00Z', {
+        category: 'challenge', eventTime: '2026-06-01T10:02:00Z',
+        observedAt: '2026-06-01T10:03:00Z',
+      }),
+    ],
+  }, '2026-06-01');
+  assert.equal(JSON.stringify(log.entries.map((entry) => entry.id)),
+    JSON.stringify(['earlier-play', 'late-play']));
+});
+
+check('chronology compares timestamps with explicit UTC offsets by instant', () => {
+  const log = FeedLog.normalize({
+    v: 1, date: '2026-06-01', entries: [
+      row('later-instant', '2026-06-01T20:00:00Z', {
+        eventTime: '2026-06-01T17:30:00-04:00',
+      }),
+      row('earlier-instant', '2026-06-01T20:00:00Z', {
+        eventTime: '2026-06-01T20:00:00Z',
+      }),
+    ],
+  }, '2026-06-01');
+  assert.equal(log.entries[0].id, 'later-instant');
+});
+
+check('merge takes the newest observation without moving an event in chronology', () => {
+  const old = row('same-event', '2026-06-01T10:10:00Z', {
+    eventTime: '2026-06-01T10:00:00Z', observedAt: '2026-06-01T10:10:00Z',
+    outcome: 'Under Review',
+  });
+  const updated = row('same-event', '2026-06-01T10:00:00Z', {
+    eventTime: '2026-06-01T10:00:00Z', observedAt: '2026-06-01T10:11:00Z',
+    outcome: 'Overturned',
+  });
+  const merged = FeedLog.mergeLogs(
+    FeedLog.normalize({ v: 1, date: '2026-06-01', entries: [old] }, '2026-06-01'),
+    FeedLog.normalize({ v: 1, date: '2026-06-01', entries: [updated] }, '2026-06-01'),
+  );
+  assert.equal(merged.entries[0].outcome, 'Overturned');
+  assert.equal(merged.entries[0].eventTime, '2026-06-01T10:00:00Z');
+});
+
+check('legacy scoring-log timestamps are retained as observation time, not event time', () => {
+  const log = FeedLog.normalize({
+    v: 1, date: '2026-06-01',
+    entries: [row('legacy-score', '2026-06-01T10:20:00Z', { category: 'scoring_change' })],
+  }, '2026-06-01');
+  assert.equal(log.entries[0].eventTime, '');
+  assert.equal(log.entries[0].observedAt, '2026-06-01T10:20:00Z');
+});
+
 check('a date log round-trips through localStorage', () => {
   const log = FeedLog.normalize({
     v: 1, date: '2026-06-01',
@@ -87,6 +144,22 @@ check('review entries survive a JSON round-trip intact (refresh restores rows)',
   assert.equal(restored.entries.length, items.length);
   const restoredIds = restored.entries.map((e) => e.id).sort();
   assert.equal(JSON.stringify(restoredIds), JSON.stringify(items.map((e) => e.id).sort()));
+});
+
+check('pending rulings and scoring changes persist together in the dedicated log data', () => {
+  const log = FeedLog.normalize({
+    v: 1, date: '2026-06-01', entries: [
+      row('pending', '2026-06-01T10:00:00Z', { category: 'os_pending' }),
+      row('change', '2026-06-01T10:05:00Z', {
+        category: 'scoring_change', eventTime: '2026-06-01T10:05:00Z',
+        observedAt: '2026-06-01T10:06:00Z',
+      }),
+    ],
+  }, '2026-06-01');
+  FeedLog.saveDate('2026-06-01', log);
+  const restored = FeedLog.loadDate('2026-06-01');
+  assert.equal(restored.entries.some((entry) => entry.category === 'os_pending'), true);
+  assert.equal(restored.entries.some((entry) => entry.category === 'scoring_change'), true);
 });
 
 check('snapshots from one game do not collide with another game', () => {

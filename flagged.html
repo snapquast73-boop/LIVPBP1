@@ -92,6 +92,12 @@
             <td><a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB Scoring Changes Log</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a></td>
           </tr>
           <tr>
+            <td>Exact time an official scorer published a reclassification</td>
+            <td></td>
+            <td><strong>UNVERIFIED</strong> — The Replay Feed sorts by the official play's <code>about.startTime</code>/<code>about.endTime</code> and records local <code>observedAt</code> separately. The feed does not establish the exact time the scoring ruling itself was published; the UI does not present retrieval time as event time.</td>
+            <td><a href="https://statsapi.mlb.com/api/v1.1/game/824027/feed/live?fields=liveData,plays,allPlays,about,startTime,endTime,result,eventType,isOut" target="_blank" rel="noopener">MLB Feed (824027)</a> · <a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB Scoring Changes Log</a></td>
+          </tr>
+          <tr>
             <td>Official manager &amp; ABS challenge counters (<code>2024-10-30</code> &amp; <code>2026-06-01</code>)</td>
             <td><code>775296</code>: away <code>0/2</code>, home <code>1/1</code>; <code>824027</code>: mgr away <code>0/1</code>, home <code>1/0</code>, ABS away <code>2/2/0</code>, home <code>1/1/1</code>; <code>822974</code>: mgr <code>0/1</code> &amp; <code>0/1</code>, ABS away <code>2/1/1</code>, home <code>2/2/0</code></td>
             <td><strong>Verified</strong> — Read verbatim from <code>gameData.review</code> and <code>gameData.absChallenges</code>; omitted (never zero-filled) when absent (e.g., pre-ABS 2024 games have no <code>absChallenges</code>).</td>

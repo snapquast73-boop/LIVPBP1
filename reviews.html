@@ -36,7 +36,7 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle alert sound — a gentle raindrop chime for new challenges/reviews/boundary calls, official-scorer pending rulings and official scoring changes (not ABS), and the same chime whenever an active review could remove a run already on the scoreboard">🔇 Sound Off</button>
+      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle the gentle raindrop chime for new review-feed events, including ABS and official-scoring log entries; click Sound On to test it">🔇 Sound Off</button>
       <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
@@ -86,12 +86,17 @@
       home, a wild pitch) are excluded, and whether replay actually removes a run is never predicted.
       <strong>Official scoring changes</strong> (a hit reclassified as an error or vice versa, a
       single changed to a double or back, a base hit changed to a fielder's choice + error, an out
-      changed to a hit, and so on) are tracked in the ✏️ Scoring Changes tab and in the All feed by
+      changed to a hit, and so on) are tracked in the separate Official Scoring Log section, not the
+      All alert feed. Official Scorer Ruling Pending rows are in that same section. Both categories
+      are retained in the browser's per-date log across refreshes. These records are detected by
       snapshotting every completed play's official classification (<code>result.eventType</code> /
       <code>result.isOut</code> / <code>count.outs</code> / error movements in <code>runners[]</code>)
       on every poll and diffing it against the previous polls — the StatsAPI payload carries no
       scoring-change marker, so the initial call and the final ruling are known only from
-      consecutive observations. Each row shows the observed initial call and the final ruling, the
+      consecutive observations. Feed order and displayed event time use the play's official
+      <code>about.startTime</code> / <code>about.endTime</code> when supplied; the local poll/observation
+      time is stored separately and is never used to reorder baseball events. Rows first seen after
+      a ruling do not claim an observed before-review score. Each row shows the observed initial call and the final ruling, the
       official score after the play, and an attribution note. Changes that coincide with a replay
       review stay on that review's row; everything else is attributed as an official scoring change
       (per MLB's own log, changes are made by the Official Scorer, the Elias Sports Bureau, or after

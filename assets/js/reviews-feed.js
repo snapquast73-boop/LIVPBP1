@@ -61,8 +61,11 @@
   var seenIds = {};
   var audioCtx = null;
   var registryReady = Promise.resolve();
+  var initialized = false;
 
   function init() {
+    if (initialized) return;
+    initialized = true;
     var params = new URLSearchParams(window.location.search);
     if (params.get('date')) currentDate = params.get('date');
     // The official status registry supplies review reasons and boundary labels;
@@ -105,7 +108,9 @@
 
   function rebuildSeen() {
     seenIds = {};
-    (log.entries || []).forEach(function (row) { seenIds[row.id] = true; });
+    (log.entries || []).forEach(function (row) {
+      seenIds[row.id] = Reviews.alertVersion(row);
+    });
   }
 
   function syncDateUI() {
@@ -357,14 +362,30 @@
     });
 
     // New rows trigger the sound / notification, once per row.
-    var fresh = collected.filter(function (row) {
-      return row && row.id && !seenIds[row.id];
+    var observedAt = new Date().toISOString();
+    collected.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      // Event time comes from the official play payload. Observation time is
+      // separate metadata so the poll clock can never reorder baseball events.
+      row.eventTime = typeof row.eventTime === 'string'
+        ? row.eventTime
+        : (row.category === 'scoring_change' || row.category === 'irregularity'
+          ? '' : (row.timestamp || ''));
+      row.observedAt = observedAt;
+      if (row.eventTime) row.timestamp = row.eventTime;
+      if (row.scoreBefore && row.category !== 'os_pending') {
+        var previous = (log.entries || []).find(function (saved) { return saved.id === row.id; });
+        Object.assign(row, Reviews.reconcileBeforeScore(row, previous));
+      }
     });
-    fresh.forEach(function (row) { seenIds[row.id] = true; });
+
+    var fresh = collected.filter(function (row) {
+      return row && row.id && seenIds[row.id] !== Reviews.alertVersion(row);
+    });
+    fresh.forEach(function (row) { seenIds[row.id] = Reviews.alertVersion(row); });
 
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'abs' && row.category !== 'scoring_change' &&
-        row.category !== 'irregularity';
+      return row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
     if (alertable.length || riskNow.length) {
@@ -434,12 +455,16 @@
     if (!el) return;
     var entries = allEntries().filter(function (e) { return e.category !== 'irregularity'; });
     var nonAbs = entries.filter(function (e) {
-      return e.category !== 'abs' && e.category !== 'scoring_change';
+      return e.category !== 'abs' && e.category !== 'scoring_change' && e.category !== 'os_pending';
     });
     var abs = entries.filter(function (e) { return e.category === 'abs'; });
-    var active = entries.filter(function (e) { return e.inProgress; });
+    var active = entries.filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending';
+    });
     var risk = entries.filter(function (e) { return e.runsAtRisk > 0; });
-    var changes = entries.filter(function (e) { return e.category === 'scoring_change'; });
+    var changes = entries.filter(function (e) {
+      return e.category === 'scoring_change' || e.category === 'os_pending';
+    });
     var flagged = allEntries().filter(function (e) { return e.category === 'irregularity'; });
 
     var boxes = [
@@ -447,7 +472,7 @@
       ['ABS Challenges', abs.length],
       ['Under Review', active.length],
       ['Runs at Risk', risk.length],
-      ['✏️ Scoring Changes', changes.length],
+      ['Official Scoring Log', changes.length],
       ['Flagged', flagged.length],
     ];
     var notice = scanHealth.stale || scanHealth.reason
@@ -470,7 +495,7 @@
     { id: 'boundary', label: 'Boundary Calls' },
     { id: 'active', label: 'Under Review' },
     { id: 'risk', label: '⚠️ Runs at Risk' },
-    { id: 'scoring_change', label: '✏️ Scoring Changes' },
+    { id: 'scoring_log', label: '📝 Official Scoring Log' },
     { id: 'irregularity', label: 'Flagged' },
   ];
 
@@ -493,7 +518,9 @@
   function renderActiveStrip() {
     var el = document.getElementById('active-strip');
     if (!el) return;
-    var active = allEntries().filter(function (e) { return e.inProgress; });
+    var active = allEntries().filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending';
+    });
     if (!active.length) {
       el.innerHTML = '';
       return;
@@ -539,11 +566,13 @@
 
   function matchesTab(e) {
     if (currentTab === 'all') {
-      // Uploaded README, verbatim: "**All** (every category except ABS pitch
-      // challenges …)"; ABS has its own tab and its own counter. Session 9a7095ef
-      // flagged PR #27 for deviating from that text — the deviation was reverted,
-      // see COORDINATION.md. Data-quality notes stay on the "Flagged" tab.
-      return e.category !== 'abs' && e.category !== 'irregularity';
+      // ABS, scorer records, and data-quality notes have dedicated sections.
+      // Every category remains in the same persisted date log.
+      return e.category !== 'abs' && e.category !== 'irregularity' &&
+        e.category !== 'scoring_change' && e.category !== 'os_pending';
+    }
+    if (currentTab === 'scoring_log') {
+      return e.category === 'scoring_change' || e.category === 'os_pending';
     }
     if (currentTab === 'active') return e.inProgress === true;
     if (currentTab === 'risk') return e.runsAtRisk > 0;
@@ -552,6 +581,7 @@
   }
 
   function trackerHtml(e) {
+    if (e.category === 'os_pending') return '';
     if (e.category === 'scoring_change') {
       return '<div class="tracker">' +
         '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
@@ -565,8 +595,12 @@
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
-    var rows = ['<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-      UI.esc(fmtScore(e.scoreBefore)) + '</span></div>'];
+    var rows = [];
+    if (e.scoreBeforeObserved === true && e.scoreBefore &&
+      (e.scoreBefore.away !== null || e.scoreBefore.home !== null)) {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
+        UI.esc(fmtScore(e.scoreBefore)) + '</span></div>');
+    }
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -578,7 +612,33 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
         UI.esc(fmtScore(e.scoreActual)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
+  }
+
+  function timestampHtml(e) {
+    var eventTime = e.eventTime || '';
+    if (eventTime) {
+      var parsed = new Date(eventTime);
+      var label = Number.isNaN(parsed.getTime()) ? eventTime : parsed.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric',
+        hour: 'numeric', minute: '2-digit', second: '2-digit',
+      });
+      var timeLabel = e.category === 'scoring_change' ? 'Play time' : 'Event';
+      return '<time class="muted small event-time" datetime="' + UI.esc(eventTime) +
+        '" title="Official play time: ' + UI.esc(eventTime) + '">' + timeLabel + ' · ' +
+        UI.esc(label) + '</time>';
+    }
+    if ((e.category === 'scoring_change' || e.category === 'irregularity') && e.observedAt) {
+      var observed = new Date(e.observedAt);
+      var observedLabel = Number.isNaN(observed.getTime()) ? e.observedAt :
+        observed.toLocaleString(undefined, {
+          year: 'numeric', month: 'short', day: 'numeric',
+          hour: 'numeric', minute: '2-digit', second: '2-digit',
+        });
+      return '<div class="muted small event-observed" title="Not the event time">Observed · ' +
+        UI.esc(observedLabel) + '</div>';
+    }
+    return '';
   }
 
   function entryHtml(e) {
@@ -586,7 +646,6 @@
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    if (e.reviewType) bits.push('code ' + e.reviewType);
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
@@ -605,6 +664,7 @@
           UI.esc(e.outcome || e.label || '') + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(e.description || e.reason || '') + '</div>' +
+      timestampHtml(e) +
       (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
       trackerHtml(e) +
       (e.counterLine ? '<div class="counter-line">' + UI.esc(e.counterLine) + '</div>' : '') +
@@ -620,9 +680,7 @@
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    var rows = allEntries().filter(matchesTab).sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    var rows = allEntries().filter(matchesTab).sort(FeedLog.compareChronology);
     if (!rows.length) {
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;

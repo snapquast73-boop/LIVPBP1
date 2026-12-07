@@ -202,7 +202,7 @@ const summaryLabels = [
   'ABS Challenges',
   'Under Review',
   'Runs at Risk',
-  '✏️ Scoring Changes',
+  'Official Scoring Log',
   'Flagged',
 ];
 for (const label of summaryLabels) {
@@ -211,16 +211,12 @@ for (const label of summaryLabels) {
   assert.ok(Number.isInteger(value) && value >= 0, `summary box "${label}" is not a reported count`);
 }
 const shownReviews = statBoxes.get('Reviews & Challenges');
-const shownAbs = statBoxes.get('ABS Challenges');
-const shownActive = statBoxes.get('Under Review');
-const shownRisk = statBoxes.get('Runs at Risk');
-// The All tab excludes ABS rows by design, so the rendered All-tab rows are the
-// Reviews & Challenges total minus the ABS ones it hides.
+// All-tab rows exclude ABS and the dedicated Official Scoring Log categories.
 const allTabRows = feedCards.length;
 assert.equal(
   allTabRows,
-  Math.max(shownReviews - shownAbs, shownRisk, shownActive),
-  'All-tab row count must equal the larger of (non-ABS review events, runs-at-risk, under-review)'
+  shownReviews,
+  'All-tab row count must equal the non-ABS review-event total'
 );
 
 // ------------------------------------ every row links to its game and its source
@@ -257,7 +253,7 @@ for (const row of doc.querySelectorAll('.active-row')) {
 const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.dataset.tab);
 assert.deepEqual(
   tabFilters,
-  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'scoring_change', 'irregularity'],
+  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'scoring_log', 'irregularity'],
   'Replay Feed filter tabs changed'
 );
 assert.equal(

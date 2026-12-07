@@ -35,10 +35,51 @@
     };
   }
 
+  function eventStamp(row) {
+    if (row && typeof row.eventTime === 'string' && row.eventTime) return row.eventTime;
+    if (row && (row.category === 'scoring_change' || row.category === 'irregularity')) return '';
+    return row && typeof row.timestamp === 'string' ? row.timestamp : '';
+  }
+
+  function observedStamp(row) {
+    if (row && typeof row.observedAt === 'string' && row.observedAt) return row.observedAt;
+    if (row && (row.category === 'scoring_change' || row.category === 'irregularity')) {
+      return row.timestamp || '';
+    }
+    return '';
+  }
+
+  function compareChronology(a, b) {
+    // Never substitute retrieval time for event time. Unknown event times are
+    // placed after timestamped events and ordered deterministically by id.
+    var aTime = eventStamp(a);
+    var bTime = eventStamp(b);
+    if (aTime && !bTime) return -1;
+    if (!aTime && bTime) return 1;
+    var aMillis = aTime ? Date.parse(aTime) : NaN;
+    var bMillis = bTime ? Date.parse(bTime) : NaN;
+    if (Number.isFinite(aMillis) && Number.isFinite(bMillis) && aMillis !== bMillis) {
+      return bMillis - aMillis;
+    }
+    if (Number.isFinite(aMillis) && !Number.isFinite(bMillis)) return -1;
+    if (!Number.isFinite(aMillis) && Number.isFinite(bMillis)) return 1;
+    var byTime = String(bTime).localeCompare(String(aTime));
+    if (byTime) return byTime;
+    return String(a && a.id || '').localeCompare(String(b && b.id || ''));
+  }
+
   function normalize(payload, dateStr) {
     if (!payload || typeof payload !== 'object') return emptyLog(dateStr);
     var entries = Array.isArray(payload.entries) ? payload.entries.filter(function (row) {
       return row && typeof row === 'object' && typeof row.id === 'string';
+    }).map(function (row) {
+      var copy = Object.assign({}, row);
+      var nonEvent = copy.category === 'scoring_change' || copy.category === 'irregularity';
+      if (typeof copy.eventTime !== 'string') copy.eventTime = nonEvent ? '' : (copy.timestamp || '');
+      // Older builds used timestamp as retrieval time for diff/irregularity rows.
+      // Preserve it as observation metadata; never present it as event time.
+      if (nonEvent && !copy.observedAt && copy.timestamp) copy.observedAt = copy.timestamp;
+      return copy;
     }) : [];
     var seen = {};
     var deduped = [];
@@ -47,9 +88,7 @@
       seen[row.id] = true;
       deduped.push(row);
     });
-    deduped.sort(function (a, b) {
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
+    deduped.sort(compareChronology);
     return {
       v: 1,
       date: dateStr,
@@ -112,13 +151,13 @@
     var byId = {};
     base.entries.concat(incoming.entries).forEach(function (row) {
       var prev = byId[row.id];
-      if (!prev || String(row.timestamp || '') >= String(prev.timestamp || '')) byId[row.id] = row;
+      var rowObserved = observedStamp(row) || row.timestamp || '';
+      var prevObserved = prev && (observedStamp(prev) || prev.timestamp || '');
+      if (!prev || String(rowObserved) >= String(prevObserved)) byId[row.id] = row;
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(function (x, y) {
-      return String(y.timestamp || '').localeCompare(String(x.timestamp || ''));
-    });
+    merged.entries.sort(compareChronology);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;
@@ -247,6 +286,7 @@
     saveDate: saveDate,
     mergeLogs: mergeLogs,
     normalize: normalize,
+    compareChronology: compareChronology,
     subscribe: subscribe,
     probeServer: probeServer,
     isServerAvailable: function () { return serverAvailable === true; },

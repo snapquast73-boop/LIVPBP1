@@ -106,6 +106,17 @@
     return r.inProgress === false ? 'Resolved' : 'Unknown';
   }
 
+  /** Stable alert version: state changes alert once; poll metadata does not. */
+  function alertVersion(row) {
+    var e = row || {};
+    return JSON.stringify([
+      e.category || '', e.label || '', e.inProgress === true,
+      e.isOverturned === true, e.outcome || '', e.description || '',
+      e.runsAtRisk || 0, JSON.stringify(e.scoreActual || null),
+      e.from && e.from.eventType || '', e.to && e.to.eventType || '',
+    ]);
+  }
+
   /* --------------------------------------------------------------- counters */
 
   function counterSnapshot(feed) {
@@ -216,6 +227,17 @@
     if (!prevPlay) return { away: 0, home: 0 };
     var s = scoreFromResult(prevPlay);
     return { away: s.away === null ? 0 : s.away, home: s.home === null ? 0 : s.home };
+  }
+
+  /** Keep a before-score only when this page actually saw the review active. */
+  function reconcileBeforeScore(row, previous) {
+    if (!row || !row.scoreBefore) return row;
+    var saved = previous || {};
+    var wasObserved = row.inProgress === true || saved.scoreBeforeObserved === true;
+    return Object.assign({}, row, {
+      scoreBeforeObserved: wasObserved,
+      scoreBefore: saved.scoreBeforeObserved === true ? saved.scoreBefore : row.scoreBefore,
+    });
   }
 
   function challengerInfo(rd, description, gameData, awayAbbr, homeAbbr) {
@@ -393,7 +415,8 @@
           countersSummary: countersSummary(counters, awayAbbr, homeAbbr),
           counters: counters,
           gameStatus: (gameData.status && gameData.status.detailedState) || '',
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          eventTime: about.startTime || about.endTime || '',
+          timestamp: about.startTime || about.endTime || '',
         };
 
         if (d.playIndex !== null && d.playIndex !== undefined) {
@@ -464,7 +487,8 @@
             id: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.id) || null,
             name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
           },
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          eventTime: about.startTime || about.endTime || '',
+          timestamp: about.startTime || about.endTime || '',
           note: 'A pending official-scorer ruling decides how the play is charged; ' +
             'it never removes a run from the score.',
         });
@@ -511,6 +535,8 @@
         errors: errorRunners,
         inning: about.inning,
         halfInning: about.halfInning,
+        startTime: about.startTime || '',
+        endTime: about.endTime || '',
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
       };
     });
@@ -557,7 +583,9 @@
           to: { event: after.event, eventType: after.eventType, isOut: after.isOut },
           description: after.description,
           scoreActual: { away: after.awayScore, home: after.homeScore },
-          timestamp: new Date().toISOString(),
+          eventTime: after.endTime || after.startTime || '',
+          timestamp: after.endTime || after.startTime || '',
+          observedAt: new Date().toISOString(),
           note: 'Observed by diffing consecutive StatsAPI polls; the payload carries no ' +
             'scoring-change marker.',
         });
@@ -577,7 +605,9 @@
           label: 'Payload edit without reclassification',
           detail: 'Description/RBI/score changed with no change to the official ' +
             'classification (' + (before.eventType || '?') + '). Not corrected or hidden.',
-          timestamp: new Date().toISOString(),
+          eventTime: '',
+          timestamp: '',
+          observedAt: new Date().toISOString(),
         });
       }
     });
@@ -593,7 +623,9 @@
         category: 'irregularity',
         label: 'Play disappeared from payload',
         detail: 'Play ' + key + ' was present in the previous poll and is absent now.',
-        timestamp: new Date().toISOString(),
+        eventTime: '',
+        timestamp: '',
+        observedAt: new Date().toISOString(),
       });
     });
 
@@ -635,6 +667,8 @@
     categoryFromStatus: categoryFromStatus,
     classifyReview: classifyReview,
     outcomeText: outcomeText,
+    alertVersion: alertVersion,
+    reconcileBeforeScore: reconcileBeforeScore,
     counterSnapshot: counterSnapshot,
     counterLine: counterLine,
     countersSummary: countersSummary,

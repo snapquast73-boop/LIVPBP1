@@ -87,7 +87,7 @@ function waitFor(fn, timeoutMs) {
   });
 }
 
-async function renderPage(pageFile, { query, until }) {
+async function renderPage(pageFile, { query, until, storage }) {
   const htmlPath = path.join(REPO_ROOT, pageFile);
   const html = fs.readFileSync(htmlPath, 'utf8');
   const calls = [];
@@ -99,6 +99,7 @@ async function renderPage(pageFile, { query, until }) {
   });
   const win = dom.window;
   openWindows.push(win);
+  Object.entries(storage || {}).forEach(([key, value]) => win.localStorage.setItem(key, value));
   win.fetch = makeFetch(calls);
   win.addEventListener('error', (ev) => errors.push('window error: ' + (ev.message || ev.type)));
   const origError = win.console.error;
@@ -226,19 +227,82 @@ await run('replay feed renders rows, stats, active strip and risk banner', async
   const stats = doc.getElementById('feed-stats').textContent;
   assert.match(stats, /Reviews & Challenges/);
   assert.match(stats, /ABS Challenges/);
-  assert.match(stats, /Scoring Changes/);
+  assert.match(stats, /Official Scoring Log/);
   assert.match(doc.getElementById('active-strip').textContent, /Under review now/);
   assert.match(doc.getElementById('banner').textContent, /Runs at risk/);
   const feedText = doc.getElementById('feed-list').textContent;
   assert.match(feedText, /COL @ LAA/);
   assert.match(feedText, /Before review/);
   assert.match(feedText, /Challenges left/);
+  assert.ok(doc.querySelector('#feed-tabs [data-tab="scoring_log"]'),
+    'pending rulings and scoring changes have a dedicated section');
+  assert.ok(doc.querySelector('#feed-list time.event-time'),
+    'rendered rows expose the official play event time');
+  assert.doesNotMatch(feedText, /code (?:MA|MC)|challengeTeamId|Official payload|Before-review score was not observed/,
+    'internal payload fields and unavailable-score explanations stay out of the tracker');
+  const sound = doc.getElementById('sound-toggle-btn');
+  const priorSoundState = sound.getAttribute('aria-pressed');
+  sound.dispatchEvent(new page.win.MouseEvent('click', { bubbles: true }));
+  assert.notEqual(sound.getAttribute('aria-pressed'), priorSoundState,
+    'sound toggle must respond to a user gesture (before=' + priorSoundState + ', after=' +
+    sound.getAttribute('aria-pressed') + ', errors=' + page.errors.join('; ') + ')');
+  assert.equal(page.win.localStorage.getItem('livpbp_sound'),
+    sound.getAttribute('aria-pressed') === 'true' ? '1' : '0',
+    'sound setting persists for future visits');
   const storedKey = 'livpbp_feed_log_2026-06-01';
   const storedRaw = page.win.localStorage.getItem(storedKey);
   assert.ok(storedRaw, 'feed log must be persisted to localStorage');
-  assert.ok(JSON.parse(storedRaw).entries.length >= 2, 'persisted log must hold the scanned rows');
+  const savedEntries = JSON.parse(storedRaw).entries;
+  assert.ok(savedEntries.length >= 2, 'persisted log must hold the scanned rows');
+  assert.ok(savedEntries.every((entry) => typeof entry.observedAt === 'string'),
+    'poll observation time is stored independently');
+  assert.ok(savedEntries.some((entry) => typeof entry.eventTime === 'string' && entry.eventTime),
+    'official event timestamps are persisted independently');
   assert.deepEqual(page.errors.filter((e) => !/feed-log|static hosting/i.test(e)), [],
     'no unexpected page errors');
+  page.win.close();
+});
+
+await run('official scoring records stay in their own persisted feed section', async () => {
+  const key = 'livpbp_feed_log_2026-06-01';
+  const saved = {
+    v: 1, date: '2026-06-01', entries: [
+      {
+        id: '824027:901:os:2', gamePk: 824027, awayAbbr: 'COL', homeAbbr: 'LAA',
+        inning: 9, halfInning: 'bottom', category: 'os_pending',
+        label: 'Official Scorer Ruling Pending', reason: 'Official Scorer Ruling Pending',
+        outcome: 'Pending', inProgress: true, eventTime: '2026-06-01T23:50:00.000Z',
+        timestamp: '2026-06-01T23:50:00.000Z', observedAt: '2026-06-01T23:51:00.000Z',
+      },
+      {
+        id: '824027:900:score', gamePk: 824027, awayAbbr: 'COL', homeAbbr: 'LAA',
+        inning: 9, halfInning: 'bottom', category: 'scoring_change',
+        label: 'Official Scoring Change', description: 'Official scoring correction',
+        from: { event: 'Single', eventType: 'single' }, to: { event: 'Double', eventType: 'double' },
+        scoreActual: { away: 2, home: 1 }, eventTime: '2026-06-01T23:49:00.000Z',
+        timestamp: '2026-06-01T23:49:00.000Z', observedAt: '2026-06-01T23:52:00.000Z',
+      },
+    ],
+  };
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01', storage: { [key]: JSON.stringify(saved) },
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const doc = page.win.document;
+  assert.doesNotMatch(doc.getElementById('feed-list').textContent,
+    /Official Scorer Ruling Pending|Official scoring correction/,
+    'the All alert feed excludes official scoring-log entries');
+  doc.querySelector('#feed-tabs [data-tab="scoring_log"]').click();
+  const logText = doc.getElementById('feed-list').textContent;
+  assert.match(logText, /Official Scorer Ruling Pending/);
+  assert.match(logText, /Initial call.*Single/);
+  assert.match(logText, /Final ruling.*Double/);
+  assert.match(logText, /Official scoring correction/);
+  assert.ok(doc.querySelector('#feed-list time.event-time'), 'persisted scorer rows keep official play time');
+  for (const card of doc.querySelectorAll('#feed-list article.feed-card')) {
+    assert.ok(card.querySelector('a[href="https://statsapi.mlb.com/api/v1.1/game/824027/feed/live"]'),
+      'each persisted scorer row links to its official MLB source');
+  }
   page.win.close();
 });
 

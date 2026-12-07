@@ -71,6 +71,10 @@ check('review parser finds play-level and event-level reviews exactly once', () 
   assert.equal(mgr.reviewType, 'MA');
   assert.equal(mgr.inProgress, true);
   assert.equal(mgr.outcome, 'Under Review');
+  const reviewPlay = feed.liveData.plays.allPlays.find((play) =>
+    play.about.atBatIndex === mgr.atBatIndex);
+  assert.equal(mgr.eventTime, reviewPlay.about.startTime,
+    'review feed chronology anchors to the stable official play start, not the poll time');
 });
 
 check('runs-at-risk uses only scoring movements tied to the reviewed event', () => {
@@ -149,6 +153,35 @@ check('official-scorer pending rulings come from the API event types', () => {
   assert.equal(rows[0].label, 'Official Scorer Ruling Pending');
 });
 
+check('alert version changes on official event updates, not polling metadata', () => {
+  const active = { category: 'review', label: 'Replay Review', inProgress: true,
+    isOverturned: false, outcome: 'Under Review', description: 'Review requested', observedAt: '10:00' };
+  const sameState = Object.assign({}, active, { observedAt: '10:01', countersSummary: 'new counter' });
+  const resolved = Object.assign({}, active, {
+    inProgress: false, isOverturned: true, outcome: 'Overturned', observedAt: '10:02',
+  });
+  assert.equal(Reviews.alertVersion(active), Reviews.alertVersion(sameState));
+  assert.notEqual(Reviews.alertVersion(active), Reviews.alertVersion(resolved));
+});
+
+check('before-review score is shown only when the active review was actually observed', () => {
+  const finalOnly = Reviews.reconcileBeforeScore({
+    id: 'game:1:p:MC', inProgress: false, scoreBefore: { away: 2, home: 1 },
+  }, null);
+  assert.equal(finalOnly.scoreBeforeObserved, false,
+    'opening after a ruling must not present a reconstructed score as observed');
+
+  const firstObservation = Reviews.reconcileBeforeScore({
+    id: 'game:1:p:MC', inProgress: true, scoreBefore: { away: 2, home: 1 },
+  }, null);
+  const resolved = Reviews.reconcileBeforeScore({
+    id: 'game:1:p:MC', inProgress: false, scoreBefore: { away: 3, home: 1 },
+  }, firstObservation);
+  assert.equal(resolved.scoreBeforeObserved, true);
+  assert.deepEqual(resolved.scoreBefore, { away: 2, home: 1 },
+    'resolution keeps the before-score recorded during the live review');
+});
+
 check('scoring changes need an observable reclassification', () => {
   const snap1 = Reviews.snapshotPlays(feed);
   const edited = JSON.parse(JSON.stringify(feed));
@@ -160,6 +193,9 @@ check('scoring changes need an observable reclassification', () => {
   assert.equal(diff.changes.length, 1, 'hit -> error should be one scoring change');
   assert.equal(diff.changes[0].from.eventType, 'double');
   assert.equal(diff.changes[0].to.eventType, 'error');
+  assert.equal(diff.changes[0].eventTime, feed.liveData.plays.allPlays[1].about.endTime);
+  assert.equal(diff.changes[0].timestamp, diff.changes[0].eventTime);
+  assert.ok(diff.changes[0].observedAt, 'poll time is retained separately');
   assert.equal(diff.irregularities.length, 0);
 
   const softEdit = JSON.parse(JSON.stringify(feed));

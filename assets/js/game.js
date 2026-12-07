@@ -517,7 +517,13 @@
   /* ---------------------------------------------------------------- reviews */
 
   function updateReviewState(feed) {
-    lastReviews = Reviews.extractGameReviews(feed);
+    var previousById = {};
+    lastReviews.forEach(function (row) { previousById[row.id] = row; });
+    lastReviews = Reviews.extractGameReviews(feed).map(function (row) {
+      return row.category === 'os_pending'
+        ? row
+        : Reviews.reconcileBeforeScore(row, previousById[row.id]);
+    });
     var badge = document.getElementById('reviews-tab-count');
     if (badge) {
       badge.textContent = String(lastReviews.length);
@@ -538,14 +544,17 @@
   }
 
   function scoreTracker(entry) {
+    if (entry.category === 'os_pending') return '';
     var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
+    var rows = [];
+    if (entry.scoreBeforeObserved === true && entry.scoreBefore &&
+      (before.away !== null || before.home !== null)) {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
         UI.esc((before.away === null ? '—' : before.away) + '–' +
-          (before.home === null ? '—' : before.home)) + '</span></div>',
-    ];
+          (before.home === null ? '—' : before.home)) + '</span></div>');
+    }
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -558,7 +567,7 @@
         UI.esc((actual.away === null ? '—' : actual.away) + '–' +
           (actual.home === null ? '—' : actual.home)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
   function reviewCard(entry) {
