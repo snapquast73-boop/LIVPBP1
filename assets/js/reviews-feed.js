@@ -80,6 +80,7 @@
   var ticker = null;
   var countdown = 0;
   var scanning = false;
+  var latestSweep = 0;
   var sweeping = false;
   var sweepTimer = null;
   var sweepLive = false;
@@ -449,6 +450,8 @@
   function ingestFetched(fetched) {
     var collected = [];
     var irregularities = [];
+    var scoringPending = [];
+    var scoringChanges = [];
     fetched.forEach(function (item) {
       if (!item.feed) return;
       var feed = item.feed;
@@ -468,12 +471,14 @@
         var diff = Reviews.diffSnapshots(prev, snap);
         collected = collected.concat(diff.changes);
         irregularities = irregularities.concat(diff.irregularities);
+        if (global.ScoringLog) {
+          scoringChanges = scoringChanges.concat(
+            ScoringLog.changesFromSnapshots(prev, snap, currentDate));
+        }
       }
       log.snapshots = log.snapshots || {};
       log.snapshots[gamePk] = snap;
 
-      var codes = {};
-      reviews.forEach(function (r) { if (r.reviewType) codes[r.reviewType] = true; });
       var feedHasReview = reviews.length > 0;
       if (!feedHasReview && item.code) {
         var row = statusRow(item.game, feed, item.code, gamePk);
@@ -483,6 +488,17 @@
       // the sweep does not refetch the same review over and over.
       seenIds[gamePk + ':status:' + item.code] = true;
     });
+
+    // The Official Scoring log is updated here too, but through its own storage
+    // and its own module: it neither reads nor triggers the alert path below.
+    try {
+      if (global.ScoringLog) {
+        ScoringLog.record(scoringPending, scoringChanges);
+        ScoringLog.render(document.getElementById('official-scoring'));
+      }
+    } catch (err) {
+      console.warn('ReplayFeed: official scoring log unavailable', err);
+    }
 
     var fresh = collected.filter(function (row) { return row && row.id && !seenIds[row.id]; });
     fresh.forEach(function (row) { seenIds[row.id] = true; });

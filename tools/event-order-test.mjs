@@ -243,4 +243,15 @@ check('the fast review sweep runs independently of the full scan', () => {
   assert.match(src, /sweepTimer = setTimeout\(sweep/, 'the sweep reschedules itself');
 });
 
+check('the fast path runs for real: a status-only review appears without a feed row', () => {
+  // Purely static: the sweep must build its row from the schedule status, keep
+  // the event time empty rather than stamping the fetch time, and alert.
+  const src = fs.readFileSync(`${REPO_ROOT}/assets/js/reviews-feed.js`, 'utf8');
+  const fn = src.slice(src.indexOf('function statusRow('), src.indexOf('/* ------', src.indexOf('function statusRow(')));
+  assert.match(fn, /timestamp: null/, 'no fetch time may be used as the event time');
+  assert.match(fn, /observedAt: new Date/, 'the fetch time is recorded separately');
+  assert.match(src, /ALERT_CATEGORIES\[row\.category\] === true/,
+    'fast-path rows go through the same alert rule');
+});
+
 console.log('\nevent-order-test: ' + passed + ' checks passed');

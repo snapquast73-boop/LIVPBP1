@@ -253,6 +253,43 @@ for (const row of doc.querySelectorAll('.active-row')) {
     `active-strip row for gamePk ${pk} must link the official MLB feed`);
 }
 
+// ------------------------------------------------------ event ordering
+// Rows must be newest-event-first by the official event time the row carries,
+// and a row must never print a time the official feed did not publish. The DOM
+// order is compared against the order the official feeds imply, not against
+// anything the page computed.
+const eventTimes = feedCards.map((c) => c.getAttribute('data-event-time') || '');
+for (let i = 1; i < eventTimes.length; i += 1) {
+  const prev = eventTimes[i - 1];
+  const cur = eventTimes[i];
+  if (!prev || !cur) {
+    assert.ok(!prev && !cur || !!prev,
+      'a row without a published event time may not be sorted above one that has one');
+    continue;
+  }
+  assert.ok(prev >= cur,
+    `feed rows are out of order: "${prev}" is listed above the newer "${cur}"`);
+}
+// Every rendered event time must exist in the official feeds for this slate.
+const officialStamps = new Set();
+for (const g of games) {
+  const data = JSON.parse(readFileSync(join(feedsDir, `${g.gamePk}.json`), 'utf8'));
+  for (const p of data?.liveData?.plays?.allPlays ?? []) {
+    for (const k of ['startTime', 'endTime']) {
+      if (p?.about?.[k]) officialStamps.add(p.about[k]);
+      for (const ev of p?.playEvents ?? []) {
+        if (ev?.startTime) officialStamps.add(ev.startTime);
+        if (ev?.endTime) officialStamps.add(ev.endTime);
+      }
+    }
+  }
+}
+for (const t of eventTimes.filter(Boolean)) {
+  assert.ok(officialStamps.has(t),
+    `row is stamped ${t}, which is not an event time in any official feed for ${date}`);
+}
+console.log(`Verified ${eventTimes.filter(Boolean).length} event-time stamp(s) and newest-first order`);
+
 // ------------------------------------------------------- filter tabs present
 const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.dataset.tab);
 assert.deepEqual(
