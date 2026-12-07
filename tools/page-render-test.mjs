@@ -291,6 +291,15 @@ await run('replay feed timestamps every row from the payload and stays ordered',
   assert.equal(doc.getElementById('sound-toggle-btn').textContent.indexOf('Sound Off') >= 0, true);
   assert.ok(doc.getElementById('sound-test-btn'), 'test button exists');
   assert.ok(doc.querySelector('a[href="scoring.html"]'), 'scoring log is reachable');
+  // The stats bar is parsed as label+number boxes; no sentence may live there.
+  for (const box of doc.querySelectorAll('#feed-stats .stat-box')) {
+    assert.match(box.querySelector('.stat-val').textContent.trim(), /^\d+$/,
+      'every stat value must be a number: ' + box.textContent);
+  }
+  assert.equal(doc.querySelector('#feed-stats .alert-health'), null,
+    'the alert-status sentence belongs outside #feed-stats');
+  assert.match(doc.getElementById('alert-status').textContent, /Last alert/,
+    'the last-alert line is rendered in its own region');
   page.win.close();
 });
 

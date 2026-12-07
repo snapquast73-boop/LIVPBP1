@@ -649,6 +649,8 @@ input[type="date"] {
   white-space: nowrap;
 }
 .when-soft { font-style: italic; }
+.alert-status-wrap { margin-top: 10px; }
+.alert-status-wrap:empty { display: none; }
 .alert-health {
   flex-basis: 100%;
   background: var(--surface);

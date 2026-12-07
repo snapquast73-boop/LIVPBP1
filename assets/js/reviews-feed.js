@@ -546,8 +546,27 @@
     }));
   }
 
+  /**
+   * The "last alert" status is its own line, deliberately outside #feed-stats:
+   * that region is read as stat boxes (label + number), and a sentence there
+   * would be misread as a count.
+   */
+  function renderAlertStatus() {
+    var el = document.getElementById('alert-status');
+    if (!el) return;
+    if (!lastAlert.at) {
+      el.innerHTML = '';
+      return;
+    }
+    el.innerHTML = '<div class="alert-health" role="status">🔔 Last alert ' +
+      UI.esc(FeedOrder.agoText(new Date(lastAlert.at).toISOString())) +
+      ' — ' + UI.esc(lastAlert.label) +
+      (AlertSound.isEnabled() ? '' : ' · sound is off') + '</div>';
+  }
+
   function renderAll() {
     renderStats();
+    renderAlertStatus();
     renderTabs();
     renderActiveStrip();
     renderBanner();
@@ -584,12 +603,6 @@
         '</div>'
       : '';
     if (lastAlert.at) {
-      // Deliberately not `.scan-health`: that class means "totals are stale or
-      // incomplete", and the alert line says nothing about data health.
-      notice += '<div class="alert-health">🔔 Last alert ' +
-        UI.esc(FeedOrder.agoText(new Date(lastAlert.at).toISOString())) +
-        ' — ' + UI.esc(lastAlert.label) +
-        (AlertSound.isEnabled() ? '' : ' · sound is off') + '</div>';
     }
     el.innerHTML = notice + boxes.map(function (b) {
       return '<div class="stat-box"><div class="stat-val">' + b[1] + '</div>' +
