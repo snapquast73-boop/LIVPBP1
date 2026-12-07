@@ -36,8 +36,7 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Turn the alert sound on or off. When on, a soft rain-drop plays for every new event in this feed: challenges, reviews, boundary calls, pitch challenges, official-scorer pending rulings and scoring changes.">🔇 Sound Off</button>
-      <button id="sound-test-btn" class="btn btn-ghost" title="Play the alert sound once, so you can check it works and that this browser allows audio">🔔 Test sound</button>
+      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle and test a gentle three-second raindrop alert for new replay, challenge, boundary and ABS events">🔇 Sound Off</button>
       <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
@@ -54,15 +53,22 @@
 
     <section id="feed-stats" class="reviews-summary-bar"></section>
 
-    <nav id="feed-tabs" class="tabs" aria-label="Filter feed"></nav>
+    <section class="scoring-log-panel" aria-labelledby="scoring-log-heading">
+      <div class="scoring-log-head">
+        <div>
+          <h2 id="scoring-log-heading">Official Scoring Log</h2>
+          <p>Observed pending rulings and scoring changes are saved in this browser and kept separate from replay alerts.</p>
+        </div>
+        <nav id="scoring-log-tabs" class="tabs" aria-label="Filter official scoring log"></nav>
+      </div>
+      <div id="scoring-log-list" aria-live="polite"></div>
+    </section>
+
+    <nav id="feed-tabs" class="tabs" aria-label="Filter replay alerts"></nav>
 
     <section id="feed-list" class="feed-list" aria-live="polite"></section>
 
     <div id="status-line" class="status-line"></div>
-
-    <!-- Official Scoring: pending rulings + scoring changes. Separate section,
-         separate storage, separate script; never feeds the alert sound. -->
-    <section id="official-scoring" class="official-scoring" aria-label="Official scoring log"></section>
   </main>
 
   <footer class="site-footer">
@@ -81,8 +87,9 @@
       manager challenges; <code>gameData.absChallenges.away/home.usedSuccessful/usedFailed/remaining</code>
       for ABS) — never derived by counting feed events, and never zero-filled when a counter is
       absent (e.g. pre-ABS seasons). A used-counter that moves backwards between polls is flagged
-      as an irregularity on the affected rows instead of being corrected or hidden. The score tracker separates the observed call-on-field score,
-      conditional possibilities, and an attributable official score after resolution when exposed.
+      as an irregularity on the affected rows instead of being corrected or hidden. The score tracker
+      shows conditional possibilities and an attributable official score after resolution when exposed;
+      it does not claim a pre-review score was observed.
       Possibilities use only runs tied to the reviewed event and are not predictions of the ruling
       or runner placement.
       A review is flagged <strong>Runs at Risk</strong> only when the official payload credits one or
@@ -91,8 +98,9 @@
       home, a wild pitch) are excluded, and whether replay actually removes a run is never predicted.
       <strong>Official scoring changes</strong> (a hit reclassified as an error or vice versa, a
       single changed to a double or back, a base hit changed to a fielder's choice + error, an out
-      changed to a hit, and so on) are tracked in the ✏️ Scoring Changes tab and in the All feed by
-      snapshotting every completed play's official classification (<code>result.eventType</code> /
+      changed to a hit, and so on) are tracked in the separate Official Scoring Log above the replay
+      feed, not played as alerts. The log also holds official-scorer pending rulings. Changes are
+      detected by snapshotting every completed play's official classification (<code>result.eventType</code> /
       <code>result.isOut</code> / <code>count.outs</code> / error movements in <code>runners[]</code>)
       on every poll and diffing it against the previous polls — the StatsAPI payload carries no
       scoring-change marker, so the initial call and the final ruling are known only from
@@ -103,8 +111,7 @@
       a player/club review —
       <a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">mlb.com/official-information/scoring-changes</a>).
       A change can only be tracked when its initial call was observed before the change landed;
-      finals are re-scanned for 30 minutes after they end (at most every 30 seconds) to catch
-      rulings published after the game. Payload edits without a reclassification (description /
+      the page cannot reconstruct a baseline from a game opened after that change. Payload edits without a reclassification (description /
       RBI / score only) and plays that vanish from the payload are flagged as irregularities for
       review, never corrected or hidden.
       Every tracked entry is also logged to this browser (one log per date, newest seven dates
@@ -112,6 +119,7 @@
       scoring baselines and the flagged irregularities before the first scan runs; the log holds
       only observed payload data, and anything malformed in it is dropped with a console warning
       rather than guessed.
+      The Replay Feed targets a five-second scan while games are Live (one schedule request plus feeds for non-preview games); this is client polling, not an MLB delivery-time guarantee, and HTTP 429 backoff takes precedence. Events are ordered by the official play/pitch timestamp when the feed provides one; otherwise time is left blank. The sound toggle plays a gentle three-second preview when enabled; replay/challenge/ABS feed events chime, while the separate scoring log does not.
       <a href="flagged.html">Flagged for Review</a> — indicators, counters and
       reconstruction notes that need a human check.
       Not affiliated with MLB or MLB Advanced Media.
@@ -122,7 +130,6 @@
   <script src="assets/js/ui.js"></script>
   <script src="assets/js/reviews.js"></script>
   <script src="assets/js/feed-log.js"></script>
-  <script src="assets/js/scoring-log.js"></script>
   <script src="assets/js/reviews-feed.js"></script>
 </body>
 </html>

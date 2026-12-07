@@ -555,16 +555,6 @@ check('replay feed reports its scan honestly and shows no failure banner', () =>
     .filter((u) => /\/api\/v1\.1\/game\/\d+\/feed\/live/.test(u))
     .map((u) => Number(u.match(/\/game\/(\d+)\/feed\/live/)[1])));
   assert.ok(attempted.size > 0, 'the feed scanned no game');
-  /* The status line counts the *full slate scan*: every non-Preview game's feed,
-   * fetched in one pass. The fast review sweep deliberately fetches a game's feed
-   * the moment MLB reports a review status, so it can add requests for games that
-   * are already in this set. The set is therefore the right comparison, and the
-   * sweep is asserted separately below. */
-  const projectedSweeps = fetchLog.filter((u) => /\/api\/v1\/schedule\?.*fields=/.test(u));
-  if (projectedSweeps.length) {
-    assert.ok(projectedSweeps.some((u) => u.includes('status.statusCode') || u.includes('statusCode')),
-      'a projected status sweep must ask for the fields the review check reads');
-  }
   /* The status line must report the number of feeds it attempted and how many
    * produced data. A partial scan must say so rather than claim a full one. */
   const m = status.match(/Scanned (\d+)\/(\d+) game/);

@@ -537,67 +537,38 @@
       }).join(' · ') + '</div>';
   }
 
-  function fmtScore(score) {
-    if (!score || (score.away === null && score.home === null)) return '';
-    return (score.away === null ? '–' : score.away) + '–' +
-      (score.home === null ? '' : score.home);
-  }
-
-  function trackerRow(label, value, note) {
-    return '<div class="tracker-row"><span class="stat-lbl">' + UI.esc(label) +
-      '</span><span>' + UI.esc(value) +
-      (note ? ' <span class="muted">(' + UI.esc(note) + ')</span>' : '') + '</span></div>';
-  }
-
-  /**
-   * Score tracker, in plain language. A score the payload does not carry is
-   * left blank and labelled "not observed" — never printed as a zero — and the
-   * cell is not decorated with field names or engineering notes.
-   */
   function scoreTracker(entry) {
-    var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    var known = entry.scoreBeforeObserved !== false && fmtScore(before) !== '';
+    // The current snapshot cannot prove that the pre-review score was observed
+    // before the ruling; omit it rather than imply a live-captured baseline.
     var rows = [];
-    rows.push(known ? trackerRow('Before review', fmtScore(before))
-      : trackerRow('Before review', '', 'not observed'));
     if (possible) {
-      rows.push(trackerRow('Possible after', fmtScore(possible),
-        'if the reviewed run(s) come off'));
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
+        UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
     } else if (entry.runsAtRisk) {
-      rows.push(trackerRow('Possible after', '', 'score impact pending'));
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
+        'score impact pending</span></div>');
     }
-    if (actual && (actual.away !== null || actual.home !== null)) {
-      rows.push(trackerRow('Actual after', fmtScore(actual)));
+    if (typeof actual.away === 'number' || typeof actual.home === 'number') {
+      rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
+        UI.esc((typeof actual.away === 'number' ? actual.away : '—') + '–' +
+          (typeof actual.home === 'number' ? actual.home : '—')) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    var html = '<div class="tracker">' + rows.join('') + '</div>';
-    if (!known) {
-      html += '<div class="muted small">The before-review score was not visible yet when ' +
-        'this page first saw the play.</div>';
-    }
-    return html;
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
-  /** Official game state at the reviewed play, blank where the payload is. */
-  function stateBox(state, title) {
-    if (!state) return '';
-    var items = [
-      ['Score', (state.awayScore === null && state.homeScore === null) ? ''
-        : fmtScore({ away: state.awayScore, home: state.homeScore })],
-      ['Count', (state.balls === null || state.strikes === null) ? '' :
-        state.balls + '-' + state.strikes],
-      ['Outs', state.outs === null ? '' : String(state.outs)],
-      ['Batter', state.batter || ''],
-      ['Pitcher', state.pitcher || ''],
-    ];
-    var shown = items.filter(function (p) { return p[1] !== ''; });
-    if (!shown.length) return '';
-    return '<div class="state-box"><div class="stat-lbl">' + UI.esc(title) + '</div>' +
-      shown.map(function (p) {
-        return '<div class="state-item"><span class="muted">' + UI.esc(p[0]) + '</span> ' +
-          UI.esc(p[1]) + '</div>';
-      }).join('') + '</div>';
+  function reviewTimeHtml(entry) {
+    if (!entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<div class="muted small event-time">Event time · <time datetime="' +
+      UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time></div>';
   }
 
   function reviewCard(entry) {
@@ -610,13 +581,10 @@
       challengeBits.push('pitch ' + (entry.pitchNumber || '') + ' (after ' +
         entry.pitchCountBefore + ')');
     }
-    if (entry.timestamp) {
-      challengeBits.unshift(UI.isToday(entry.timestamp)
-        ? UI.formatClock(entry.timestamp) : UI.formatStamp(entry.timestamp));
-    }
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
+    if (typeof entry.outsAfter === 'number') challengeBits.push(entry.outsAfter + ' out(s) after event');
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
@@ -627,11 +595,10 @@
           UI.esc(entry.outcome) + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
+      reviewTimeHtml(entry) +
       (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
-      stateBox(entry.stateBefore, 'Game state before') +
-      stateBox(entry.stateAfter, 'Game state after') +
-      (entry.counterLine ? '<div class="counter-line">' + UI.esc(entry.counterLine) + '</div>' : '') +
+      (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +
       '<div class="muted small"><a href="' + UI.esc(feedUrl()) +
         '" target="_blank" rel="noopener">MLB feed</a></div>' +
       '</div>';
@@ -640,7 +607,17 @@
   function renderReviews(feed) {
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
-    var items = UI.sortEvents(lastReviews);
+    var items = lastReviews.slice().sort(function (a, b) {
+      var aHasEventTime = a.timestampSource === 'about.endTime' || a.timestampSource === 'about.startTime';
+      var bHasEventTime = b.timestampSource === 'about.endTime' || b.timestampSource === 'about.startTime';
+      var at = aHasEventTime ? Date.parse(a.timestamp || '') : NaN;
+      var bt = bHasEventTime ? Date.parse(b.timestamp || '') : NaN;
+      var aValid = Number.isFinite(at);
+      var bValid = Number.isFinite(bt);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      if (aValid && at !== bt) return bt - at;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
       return;

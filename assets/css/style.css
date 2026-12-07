@@ -631,95 +631,42 @@ input[type="date"] {
 .live-dot.stale { background: var(--amber); }
 .pitching-table { margin-top: 10px; }
 
-@media (max-width: 640px) {
-  .atbat { grid-template-columns: 1fr; }
-  .forecast-head { grid-template-columns: 1fr; }
-}
-
-/* ==========================================================================
- * Event ordering, event-time stamps, official game state, Official Scoring.
- * ==========================================================================*/
-
-/* The time the event happened, printed before the matchup. A muted chip so the
-   eye can follow it down the list; the "unknown" variant says so plainly rather
-   than printing the moment the page fetched the data. */
-.event-time {
-  display: inline-block;
-  min-width: 68px;
-  margin-right: 8px;
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.event-time.unknown {
-  font-family: var(--font);
-  font-style: italic;
-  color: var(--amber);
-}
-
-/* Official game state captured at the reviewed play: score, count, outs,
-   batter, pitcher, runners. */
-.state-box {
-  margin-top: 8px;
-  padding: 8px 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font-size: 12px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 2px 12px;
-}
-.state-box > .stat-lbl { grid-column: 1 / -1; }
-.state-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* Official Scoring: its own section, visually set apart from the feed so it is
-   obvious it is a separate log that does not trigger alerts. */
-.official-scoring {
-  max-width: 1120px;
-  margin: 26px auto 0;
-  padding: 14px 16px 18px;
+.scoring-log-panel {
+  margin-top: 18px;
+  padding: 14px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
-.os-head {
+.scoring-log-head {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 18px;
 }
-.os-title { margin: 0 0 2px; font-size: 16px; }
-.os-head p { margin: 0; max-width: 680px; }
-.os-sub {
-  margin: 18px 0 0;
+.scoring-log-head h2 { margin: 0; font-size: 18px; }
+.scoring-log-head p { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
+.scoring-log-panel .tabs { margin: 0; }
+.scoring-table-wrap { overflow-x: auto; }
+.scoring-table {
+  width: 100%;
+  border-collapse: collapse;
   font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
+  text-align: left;
 }
-.os-card { background: var(--surface-2); }
-.os-card.os-open { border-color: rgba(210, 153, 34, 0.7); }
-.os-wording {
-  margin: 6px 0;
-  padding: 6px 10px;
-  border-left: 3px solid var(--amber);
-  background: var(--amber-bg);
-  border-radius: 0 6px 6px 0;
-  font-size: 13px;
+.scoring-table th, .scoring-table td {
+  padding: 9px 10px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
 }
-.os-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 2px 0;
-  font-size: 12px;
-}
+.scoring-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.scoring-table td:first-child { white-space: nowrap; }
+.scoring-table td:nth-child(4) { min-width: 220px; }
+.scoring-table tr:last-child td { border-bottom: 0; }
+.event-time { font-variant-numeric: tabular-nums; }
 
 @media (max-width: 640px) {
-  .event-time { min-width: 0; }
-  .official-scoring { margin-left: 12px; margin-right: 12px; }
+  .atbat { grid-template-columns: 1fr; }
+  .forecast-head { grid-template-columns: 1fr; }
 }

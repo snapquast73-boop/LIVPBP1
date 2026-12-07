@@ -179,92 +179,6 @@
     return parts.join(' · ');
   }
 
-  /* ------------------------------------------------------- event ordering */
-
-  /**
-   * Newest event first, by the event's OWN official time — never by when the
-   * page happened to fetch it. This single comparator is used by every surface
-   * that lists events (Replay Feed, Game view, stored logs) so the order can
-   * never disagree between them, and so rows cannot shuffle between polls.
-   *
-   * Rules, applied in order:
-   *   1. rows with a reported event time sort above rows without one;
-   *   2. later event time sorts first (ISO-8601 UTC strings compare correctly);
-   *   3. equal event time -> later observation time first (a ruling that
-   *      resolved after the play is newer news than the play itself);
-   *   4. still equal -> id descending, which keeps pitch-level rows of one
-   *      plate appearance in their real sequence (pitch 4 above pitch 1).
-   * The comparator is total and deterministic, so re-sorting the same set
-   * always yields the same order: that is what stops the feed from jumping.
-   */
-  function compareEvents(a, b) {
-    var at = (a && a.timestamp) || '';
-    var bt = (b && b.timestamp) || '';
-    // A row whose `timestampSource` says the time came from somewhere other than
-    // the event itself is treated as having no event time: it sorts last rather
-    // than borrowing the position of an unrelated clock.
-    if (a && a.timestampSource === null && a.timestamp) at = '';
-    if (b && b.timestampSource === null && b.timestamp) bt = '';
-    if (at && !bt) return -1;
-    if (!at && bt) return 1;
-    if (at && bt && at !== bt) {
-      var pa = Date.parse(at);
-      var pb = Date.parse(bt);
-      if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) return pb - pa;
-      if (at !== bt) return at < bt ? 1 : -1;
-    }
-
-    var ao = (a && a.observedAt) || '';
-    var bo = (b && b.observedAt) || '';
-    if (ao && bo && ao !== bo) return ao < bo ? 1 : -1;
-    if (ao && !bo) return -1;
-    if (!ao && bo) return 1;
-
-    var aid = String((a && a.id) || '');
-    var bid = String((b && b.id) || '');
-    if (aid === bid) return 0;
-    return aid < bid ? 1 : -1;
-  }
-
-  /** Sort a copy of `rows` newest-event-first with the comparator above. */
-  function sortEvents(rows) {
-    return (Array.isArray(rows) ? rows.slice() : []).sort(compareEvents);
-  }
-
-  /**
-   * Clock stamp for an event's official time, to the second. Returns '' when
-   * the payload reported no event time, so the caller can print a blank plus
-   * an "unobserved" note instead of the time the page downloaded the data.
-   */
-  function formatClock(isoStr) {
-    if (!isoStr) return '';
-    var d = new Date(isoStr);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString(undefined, {
-      hour: 'numeric', minute: '2-digit', second: '2-digit',
-    });
-  }
-
-  /** Date + clock, to the second, for an event's official time. */
-  function formatStamp(isoStr) {
-    if (!isoStr) return '';
-    var d = new Date(isoStr);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleString(undefined, {
-      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
-    });
-  }
-
-  /** Same calendar day in the viewer's timezone? */
-  function isToday(isoStr) {
-    if (!isoStr) return false;
-    var d = new Date(isoStr);
-    if (Number.isNaN(d.getTime())) return false;
-    var n = new Date();
-    return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() &&
-      d.getDate() === n.getDate();
-  }
-
   function pct(value, digits) {
     if (!Number.isFinite(value)) return '—';
     return (value * 100).toFixed(digits === undefined ? 1 : digits) + '%';
@@ -288,11 +202,6 @@
     formatDateLabel: formatDateLabel,
     formatTime: formatTime,
     formatDateTime: formatDateTime,
-    formatClock: formatClock,
-    formatStamp: formatStamp,
-    isToday: isToday,
-    compareEvents: compareEvents,
-    sortEvents: sortEvents,
     teamLogoUrl: teamLogoUrl,
     teamLogoFallbackUrl: teamLogoFallbackUrl,
     teamLogoImg: teamLogoImg,

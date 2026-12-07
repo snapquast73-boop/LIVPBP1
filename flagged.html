@@ -94,7 +94,7 @@
           <tr>
             <td>Second-by-second full-game state capture and independent archival</td>
             <td></td>
-            <td><strong>NOT IMPLEMENTED / UNVERIFIED</strong> — This static-page observer polls the Replay Feed every <code>10 s</code> during live games, pauses while the page is hidden, and keeps up to <code>7</code> dates / <code>500</code> rows per date in browser storage. It does not establish a central, per-second, all-games archive or guarantee that every upstream state change was observed. No official push/SLA or historical per-second endpoint is verified here; do not treat this log as an exhaustive record.</td>
+            <td><strong>NOT IMPLEMENTED / UNVERIFIED</strong> — This static-page observer polls the Replay Feed every <code>5 s</code> during live games, pauses while the page is hidden, and keeps up to <code>7</code> dates / <code>500</code> rows per date in browser storage. It does not establish a central, per-second, all-games archive or guarantee that every upstream state change was observed. No official push/SLA or historical per-second endpoint is verified here; do not treat this log as an exhaustive record.</td>
             <td><a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live game feed (822974)</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="docs/api-compliance.md">Implemented polling limits</a></td>
           </tr>
           <tr>
@@ -110,28 +110,10 @@
             <td><a href="http://gdx.mlb.com/components/copyright.txt" target="_blank" rel="noopener">MLBAM copyright.txt</a> · <a href="https://www.mlb.com/official-information/terms-of-use" target="_blank" rel="noopener">MLB.com Terms of Use</a></td>
           </tr>
           <tr>
-            <td>Alert sound (synthesized rain-drop, <code>Web Audio</code>)</td>
+            <td>Sound chime &amp; desktop notification alerts (<code>Web Audio</code> / <code>Notification</code> APIs)</td>
             <td></td>
-            <td><strong>UNVERIFIED IN HEADLESS CI</strong> — the ~3 s rain-drop, its on/off toggle and the <strong>Test sound</strong> button are wired in <code>assets/js/reviews-feed.js</code> and <code>reviews.html</code>, and the scheduling is covered by <code>tools/event-order-test.mjs</code>; audible playback still requires an interactive browser gesture and cannot be asserted headlessly. Please confirm by ear with the Test sound button.</td>
-            <td><a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/reviews.html" target="_blank" rel="noopener">LIVPBP1 reviews.html</a> · <a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/assets/js/reviews-feed.js" target="_blank" rel="noopener">reviews-feed.js</a></td>
-          </tr>
-          <tr>
-            <td>Event ordering and event-time stamps</td>
-            <td>Newest event first, ordered by the event's own official time</td>
-            <td><strong>Verified</strong> — rows carry the play's official <code>about.endTime</code>/<code>startTime</code>; <code>tests/verify-reviews.mjs</code> re-checks both the order and that every rendered stamp exists in an official feed for that date. A row with no published time stays blank ("time not published") and is never stamped with the fetch time.</td>
-            <td><a href="https://statsapi.mlb.com/api/v1.1/game/824027/feed/live?fields=liveData,plays,allPlays,about,atBatIndex,inning,halfInning,startTime,endTime" target="_blank" rel="noopener">MLB Feed (824027 times)</a></td>
-          </tr>
-          <tr>
-            <td>Before-review score on a play observed after the ruling</td>
-            <td></td>
-            <td><strong>FLAGGED IRREGULARITY</strong> — when a page first sees a play that was already ruled on, the official feed carries no "before" score for it. The cell is left blank and labelled <em>not observed</em> instead of printing <code>0–0</code>; the site cannot recover a state it never saw. Opening the game before the ruling (or the Replay Feed running) captures it live.</td>
-            <td><a href="https://statsapi.mlb.com/api/v1.1/game/823088/feed/live" target="_blank" rel="noopener">MLB Feed (823088)</a> · <a href="https://statsapi.mlb.com/api/v1.1/game/824027/feed/live" target="_blank" rel="noopener">MLB Feed (824027)</a></td>
-          </tr>
-          <tr>
-            <td>Official Scoring log persistence</td>
-            <td>Separate <code>localStorage</code> key <code>livpbp_official_scoring_v1</code></td>
-            <td><strong>Verified</strong> — survives a refresh in the same browser; per-browser and per-device only, so it is not shared between devices and is cleared by clearing site data. No server-side store exists on static GitHub Pages.</td>
-            <td><a href="https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage" target="_blank" rel="noopener">MDN localStorage</a> · <a href="https://snapquast73-boop.github.io/LIVPBP1/reviews.html" target="_blank" rel="noopener">Published Replay Feed</a></td>
+            <td><strong>UNVERIFIED IN HEADLESS CI</strong> — Toggle controls and Web Audio raindrop chime synthesis are wired in <code>assets/js/reviews-feed.js</code>, but audible playback and OS notification prompts require interactive browser gestures and cannot be asserted headlessly.</td>
+            <td><a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/reviews.html" target="_blank" rel="noopener">LIVPBP1 reviews.html</a></td>
           </tr>
           <tr>
             <td>GitHub Pages deployment configuration &amp; SPA <code>404.html</code> path</td>
@@ -225,7 +207,7 @@
       </li>
       <li>
         <strong>Client polling is not an upstream latency guarantee.</strong>
-        The Replay Feed polls every <code>10 s</code> while a scheduled game is
+        The Replay Feed polls every <code>5 s</code> while a scheduled game is
         live (<code>60 s</code> otherwise); the page pauses polling while hidden
         and backs off after HTTP 429. These intervals describe client requests,
         not MLB publication latency or an SLA, so sub-second capture and the

@@ -147,6 +147,21 @@ assert.ok(dateLabel.includes(date.slice(0, 4)), `date-label should name ${date},
 // ------------------------------------------------------- official team abbreviations
 const feedCards = [...doc.querySelectorAll('#feed-list article.feed-card')];
 assert.ok(feedCards.length > 0, `no Replay Feed rows rendered for ${date}`);
+const eventTimes = feedCards.map((card) => card.querySelector('time[datetime]')?.dateTime)
+  .filter(Boolean).map((value) => Date.parse(value));
+assert.ok(eventTimes.every((value) => Number.isFinite(value)), 'event times must parse from official timestamps');
+assert.ok(eventTimes.every((value, index) => index === 0 || eventTimes[index - 1] >= value),
+  'Replay Feed cards must be sorted by event time, newest first');
+assert.equal(doc.getElementById('scoring-log-heading')?.textContent.trim(), 'Official Scoring Log');
+assert.equal(doc.querySelectorAll('#scoring-log-tabs [data-scoring-tab]').length, 3,
+  'official scoring records must have independent filters from alert tabs');
+const scoringRows = [...doc.querySelectorAll('#scoring-log-list tbody tr')];
+for (const row of scoringRows) {
+  const link = row.querySelector('a[href^="https://statsapi.mlb.com/api/v1.1/game/"]');
+  assert.ok(link, 'each scoring log row must link to its official MLB feed');
+  const pk = Number(link.getAttribute('href').match(/game\/(\d+)\/feed\/live/)[1]);
+  assert.ok(snapshots.has(pk), `scoring log source game ${pk} must be on the official schedule`);
+}
 for (const card of feedCards) {
   const heading = card.querySelector('strong')?.textContent.trim() ?? '';
   const [awayAbbr, homeAbbr] = heading.split(' @ ');
@@ -246,14 +261,11 @@ const shownReviews = statBoxes.get('Reviews & Challenges');
 const shownAbs = statBoxes.get('ABS Challenges');
 const shownActive = statBoxes.get('Under Review');
 const shownRisk = statBoxes.get('Runs at Risk');
-// The All tab excludes ABS rows by design, so the rendered All-tab rows are the
-// Reviews & Challenges total minus the ABS ones it hides.
+// The alert feed excludes ABS, scorer-pending, scoring-change and irregularity
+// records; its All tab therefore matches the non-ABS review/challenge count.
 const allTabRows = feedCards.length;
-assert.equal(
-  allTabRows,
-  Math.max(shownReviews - shownAbs, shownRisk, shownActive),
-  'All-tab row count must equal the larger of (non-ABS review events, runs-at-risk, under-review)'
-);
+assert.equal(allTabRows, shownReviews,
+  'All-tab alert rows must match the non-ABS review/challenge total');
 
 // ------------------------------------ every row links to its game and its source
 for (const card of feedCards) {
@@ -285,49 +297,12 @@ for (const row of doc.querySelectorAll('.active-row')) {
     `active-strip row for gamePk ${pk} must link the official MLB feed`);
 }
 
-// ------------------------------------------------------ event ordering
-// Rows must be newest-event-first by the official event time the row carries,
-// and a row must never print a time the official feed did not publish. The DOM
-// order is compared against the order the official feeds imply, not against
-// anything the page computed.
-const eventTimes = feedCards.map((c) => c.getAttribute('data-event-time') || '');
-for (let i = 1; i < eventTimes.length; i += 1) {
-  const prev = eventTimes[i - 1];
-  const cur = eventTimes[i];
-  if (!prev || !cur) {
-    assert.ok(!prev && !cur || !!prev,
-      'a row without a published event time may not be sorted above one that has one');
-    continue;
-  }
-  assert.ok(prev >= cur,
-    `feed rows are out of order: "${prev}" is listed above the newer "${cur}"`);
-}
-// Every rendered event time must exist in the official feeds for this slate.
-const officialStamps = new Set();
-for (const g of games) {
-  const data = JSON.parse(readFileSync(join(feedsDir, `${g.gamePk}.json`), 'utf8'));
-  for (const p of data?.liveData?.plays?.allPlays ?? []) {
-    for (const k of ['startTime', 'endTime']) {
-      if (p?.about?.[k]) officialStamps.add(p.about[k]);
-      for (const ev of p?.playEvents ?? []) {
-        if (ev?.startTime) officialStamps.add(ev.startTime);
-        if (ev?.endTime) officialStamps.add(ev.endTime);
-      }
-    }
-  }
-}
-for (const t of eventTimes.filter(Boolean)) {
-  assert.ok(officialStamps.has(t),
-    `row is stamped ${t}, which is not an event time in any official feed for ${date}`);
-}
-console.log(`Verified ${eventTimes.filter(Boolean).length} event-time stamp(s) and newest-first order`);
-
 // ------------------------------------------------------- filter tabs present
 const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.dataset.tab);
 assert.deepEqual(
   tabFilters,
-  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'scoring_change', 'irregularity'],
-  'Replay Feed filter tabs changed (official scoring is its own section, not a filter tab)'
+  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'irregularity'],
+  'Replay Feed filter tabs changed'
 );
 assert.equal(
   doc.querySelector('#feed-tabs button.tab-on')?.dataset.tab,

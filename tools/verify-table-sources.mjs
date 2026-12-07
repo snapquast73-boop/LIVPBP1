@@ -231,6 +231,16 @@ const reviewsWin = await renderPage(
   (doc) => doc.querySelectorAll('#feed-list article.feed-card').length >= 1
 );
 let feedCardsChecked = 0;
+assert.equal(reviewsWin.document.getElementById('scoring-log-heading')?.textContent.trim(),
+  'Official Scoring Log', 'pending rulings and scoring changes must live in a separate log section');
+for (const row of reviewsWin.document.querySelectorAll('#scoring-log-list tbody tr')) {
+  assert.ok(
+    [...row.querySelectorAll('a[href]')].some((a) =>
+      /^https:\/\/statsapi\.mlb\.com\/api\/v1\.1\/game\/\d+\/feed\/live$/.test(a.getAttribute('href'))
+    ),
+    'every official scoring log table row must link to its exact official MLB feed'
+  );
+}
 for (const card of reviewsWin.document.querySelectorAll('#feed-list article.feed-card')) {
   const links = [...card.querySelectorAll('a[href]')].map((a) => a.getAttribute('href'));
   assert.ok(
