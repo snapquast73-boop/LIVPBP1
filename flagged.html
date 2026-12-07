@@ -11,6 +11,7 @@
     <p>
       <a href="index.html">← Scoreboard</a> ·
       <a href="reviews.html">Replay Feed</a> ·
+      <a href="scoring.html">Scoring Log</a> ·
       <a href="SOURCE-PROVENANCE.md">Source Provenance</a> ·
       <a href="docs/verification-report.md">Verification Report</a> ·
       <a href="docs/api-compliance.md">API Compliance</a> ·
@@ -92,6 +93,12 @@
             <td><a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB Scoring Changes Log</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a></td>
           </tr>
           <tr>
+            <td>Second-by-second full-game state capture and independent archival</td>
+            <td></td>
+            <td><strong>NOT IMPLEMENTED / UNVERIFIED</strong> — This static-page observer polls the Replay Feed every <code>5 s</code> during live games, pauses while the page is hidden, and keeps up to <code>7</code> dates / <code>500</code> rows per date in browser storage. It does not establish a central, per-second, all-games archive or guarantee that every upstream state change was observed. No official push/SLA or historical per-second endpoint is verified here; do not treat this log as an exhaustive record.</td>
+            <td><a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live game feed (822974)</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="docs/api-compliance.md">Implemented polling limits</a></td>
+          </tr>
+          <tr>
             <td>Official manager &amp; ABS challenge counters (<code>2024-10-30</code> &amp; <code>2026-06-01</code>)</td>
             <td><code>775296</code>: away <code>0/2</code>, home <code>1/1</code>; <code>824027</code>: mgr away <code>0/1</code>, home <code>1/0</code>, ABS away <code>2/2/0</code>, home <code>1/1/1</code>; <code>822974</code>: mgr <code>0/1</code> &amp; <code>0/1</code>, ABS away <code>2/1/1</code>, home <code>2/2/0</code></td>
             <td><strong>Verified</strong> — Read verbatim from <code>gameData.review</code> and <code>gameData.absChallenges</code>; omitted (never zero-filled) when absent (e.g., pre-ABS 2024 games have no <code>absChallenges</code>).</td>
@@ -112,11 +119,11 @@
           <tr>
             <td>Alert sound timing &amp; pleasantness (3 s raindrop, <code>alert-sound.js</code>)</td>
             <td>13 oscillators scheduled over a <code>3.17 s</code> window; peak gain ≤ 0.13; no audio file</td>
-            <td><strong>PARTLY VERIFIED</strong> — The schedule length, oscillator count and gain ceiling are asserted in <code>tools/feed-order-test.mjs</code> and re-derivable from the source, but "pleasant for all-day listening" is a listener judgement that cannot be verified from an official source and is left to your ear. Audible playback still needs one user gesture (browser autoplay policy).</td>
-            <td><a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/assets/js/alert-sound.js" target="_blank" rel="noopener">LIVPBP1 alert-sound.js</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API" target="_blank" rel="noopener">MDN Web Audio API</a></td>
+            <td><strong>PARTLY VERIFIED</strong> — The 3 s raindrop is synthesised in <code>assets/js/reviews-feed.js</code> (<code>chime()</code>) with no audio asset and plays once per new alerting row; switching the sound on plays it as a preview and the <strong>Test Sound</strong> button (replay feed or Official Scoring page) plays it on demand. It is softer and longer than the previous 2.5 s beep, and the code is linked. "Pleasant for all-day listening" is a listener judgement, not something an official source can confirm, so it is left to your ear. Audible playback still needs one user gesture (browser autoplay policy).</td>
+            <td><a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/assets/js/reviews-feed.js" target="_blank" rel="noopener">LIVPBP1 reviews-feed.js</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API" target="_blank" rel="noopener">MDN Web Audio API</a></td>
           </tr>
           <tr>
-            <td>Replay Feed ordering (<code>feed-order.js</code>) — newest event first</td>
+            <td>Replay Feed ordering — newest event first</td>
             <td></td>
             <td><strong>FLAGGED LIMIT</strong> — Ordering uses the payload's own play clock (<code>about.startTime</code>/<code>about.endTime</code>) and is broken within a game by <code>atBatIndex</code>. Two different games whose plays share the same second cannot be ranked by the payload at all; the tie is broken deterministically by row id so rows never swap, but which game sits above the other at that same second is arbitrary. Nothing is invented to hide this.</td>
             <td><a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live?fields=liveData,plays,allPlays,about,atBatIndex,inning,halfInning,startTime,endTime" target="_blank" rel="noopener">MLB Feed (822974, play clocks)</a></td>
@@ -129,8 +136,8 @@
           </tr>
           <tr>
             <td>Official Scoring Log persistence (<code>scoring.html</code>)</td>
-            <td>Own <code>localStorage</code> keys (<code>livpbp_scoring_log_*</code>, 30 dates × 2000 rows); own server route <code>/api/feed-log/scoring</code></td>
-            <td><strong>PARTLY VERIFIED</strong> — Isolation (the scoring log never writes the alert log's keys) and the "first observation kept" merge are asserted in <code>tools/feed-order-test.mjs</code> and the page render test. On static GitHub Pages the log is per-browser: it survives refresh and revisits in that browser, but it is <em>not</em> shared between devices, and clearing site data erases it. Cross-device persistence requires the optional local server.</td>
+            <td><code>scoring.html</code> renders a dedicated log on its own page; <code>reviews.html</code> carries an inline panel/link for the same records; records persist through the per-date <code>FeedLog</code> envelope in browser <code>localStorage</code>, and the page keeps its own scoring-only diff baseline (<code>livpbp_scoring_snap_*</code>)</td>
+            <td><strong>PARTLY VERIFIED</strong> — The scoring page renders and the records survive a reload (asserted by the page render test). Two limits are published rather than hidden: (1) on static GitHub Pages the log is <em>per browser</em> — it survives refresh and revisits there, is not shared across devices, and is erased by clearing site data; (2) the optional <code>server.mjs</code> now also exposes <code>GET/POST /api/feed-log/scoring</code> writing to <code>data/scoring/</code> (merged by row id, earliest observation kept), tested locally but not deployable on Pages.</td>
             <td><a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">MLB Scoring Changes Log</a> · <a href="https://github.com/snapquast73-boop/LIVPBP1/blob/main/scoring.html" target="_blank" rel="noopener">LIVPBP1 scoring.html</a></td>
           </tr>
           <tr>
@@ -230,11 +237,14 @@
         estimate, never an official MLB projection.
       </li>
       <li>
-        <strong>Polling cadences vs. inherited prose.</strong> Live modules poll
-        at conservative intervals (<code>10 s</code> scoreboard,
-        <code>5 s</code> review watcher, <code>3–4 s</code> active game / replay
-        feed, paused when hidden) rather than sub-second intervals — see
-        <a href="docs/api-compliance.md">API Compliance</a>.
+        <strong>Client polling is not an upstream latency guarantee.</strong>
+        The Replay Feed polls every <code>5 s</code> while a scheduled game is
+        live (<code>60 s</code> otherwise); the page pauses polling while hidden
+        and backs off after HTTP 429. These intervals describe client requests,
+        not MLB publication latency or an SLA, so sub-second capture and the
+        "fastest feed" cannot be verified. See
+        <a href="docs/api-compliance.md">API Compliance</a> and manually inspect
+        the official <a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live feed (822974)</a>.
       </li>
       <li>
         <strong>Team logo and headshot CDNs.</strong> Images from

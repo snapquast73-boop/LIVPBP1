@@ -664,6 +664,59 @@ check('every local reference in every published page resolves to a real file', (
 });
 
 check('the published pages declare the client scripts the upload declared', () => {
+  // Each page must load the modules it needs, in dependency order. The list is
+  // read from the pages themselves (below) plus this minimum set per page, so
+  // adding a shared module does not make this check stale while a page that
+  // forgets its own dependency still fails.
+  const required = {
+    'index.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
+      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/scoreboard.js'],
+    'game.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
+      'assets/js/feed-order.js', 'assets/js/reviews.js', 'assets/js/feed-log.js',
+      'assets/js/props.js', 'assets/js/game.js'],
+    'reviews.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
+      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/reviews-feed.js'],
+    'scoring.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
+      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/scoring-log.js'],
+  };
+  for (const [page, refs] of Object.entries(required)) {
+    const html = fs.readFileSync(path.join(root, page), 'utf8');
+    for (const ref of refs) assert.ok(html.includes(ref), `${page} does not load ${ref}`);
+  }
+});
+
+check('page script order puts dependencies before their users', () => {
+  // Ranked by what each module defines for the others. Any module not listed
+  // (a new leaf module) is ranked with the previous one's group.
+  const rank = {
+    'api.js': 1, 'ui.js': 2, 'feed-order.js': 3, 'alert-sound.js': 3,
+    'reviews.js': 4, 'feed-log.js': 5, 'feed-log-scoring.js': 5, 'props.js': 6,
+    'game.js': 7, 'scoreboard.js': 7, 'reviews-feed.js': 7, 'scoring-log.js': 7,
+  };
+  for (const page of fs.readdirSync(root).filter((f) => f.endsWith('.html'))) {
+    const html = fs.readFileSync(path.join(root, page), 'utf8');
+    const srcs = [...html.matchAll(/<script src="assets\/js\/([^"]+)"/g)].map((m) => m[1]);
+    const ranks = srcs.map((s) => rank[s]);
+    assert.ok(ranks.every((r) => Number.isFinite(r)),
+      `${page} loads an unranked module: ${srcs.join(' ')}`);
+    assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b),
+      `${page} script order is not dependency-first: ${srcs.join(' ')}`);
+  }
+});
+
+check('every local reference in every published page resolves to a real file', () => {
+  for (const page of fs.readdirSync(root).filter((f) => f.endsWith('.html'))) {
+    const html = fs.readFileSync(path.join(root, page), 'utf8');
+    const refs = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1])
+      .filter((r) => !/^(https?:|data:|mailto:|#)/.test(r));
+    for (const ref of refs) {
+      const clean = ref.split('#')[0].split('?')[0].replace(/^\/LIVPBP1\//, '');
+      assert.ok(fs.existsSync(path.join(root, clean)), `${page}: dead local reference ${ref}`);
+    }
+  }
+});
+
+check('the published pages declare the client scripts the upload declared', () => {
   const expected = {
     'index.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
       'assets/js/feed-order.js', 'assets/js/reviews.js', 'assets/js/feed-log.js',

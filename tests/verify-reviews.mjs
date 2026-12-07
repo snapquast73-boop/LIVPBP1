@@ -35,10 +35,16 @@ const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? va
 // (manager challenges) and gameData.absChallenges[side].usedSuccessful/usedFailed/
 // remaining (ABS). A missing field stays missing — never zero-filled.
 const snapshots = new Map();
+const eventTimesByGame = new Map();
 for (const g of games) {
   const pk = g.gamePk;
   const data = JSON.parse(readFileSync(join(feedsDir, `${pk}.json`), 'utf8'));
   assert.equal(data.gamePk, pk, `Feed gamePk mismatch for ${pk}`);
+  const officialEventTimes = (data.liveData?.plays?.allPlays ?? []).flatMap((play) => {
+    const about = play.about ?? {};
+    return [about.endTime || about.startTime].filter((value) => typeof value === 'string');
+  });
+  eventTimesByGame.set(pk, new Set(officialEventTimes));
   const gd = data.gameData ?? {};
   const side = (obj, s) => {
     const t = obj?.[s];
@@ -141,6 +147,21 @@ assert.ok(dateLabel.includes(date.slice(0, 4)), `date-label should name ${date},
 // ------------------------------------------------------- official team abbreviations
 const feedCards = [...doc.querySelectorAll('#feed-list article.feed-card')];
 assert.ok(feedCards.length > 0, `no Replay Feed rows rendered for ${date}`);
+const eventTimes = feedCards.map((card) => card.querySelector('time[datetime]')?.dateTime)
+  .filter(Boolean).map((value) => Date.parse(value));
+assert.ok(eventTimes.every((value) => Number.isFinite(value)), 'event times must parse from official timestamps');
+assert.ok(eventTimes.every((value, index) => index === 0 || eventTimes[index - 1] >= value),
+  'Replay Feed cards must be sorted by event time, newest first');
+assert.equal(doc.getElementById('scoring-log-heading')?.textContent.trim(), 'Official Scoring Log');
+assert.equal(doc.querySelectorAll('#scoring-log-tabs [data-scoring-tab]').length, 3,
+  'official scoring records must have independent filters from alert tabs');
+const scoringRows = [...doc.querySelectorAll('#scoring-log-list tbody tr')];
+for (const row of scoringRows) {
+  const link = row.querySelector('a[href^="https://statsapi.mlb.com/api/v1.1/game/"]');
+  assert.ok(link, 'each scoring log row must link to its official MLB feed');
+  const pk = Number(link.getAttribute('href').match(/game\/(\d+)\/feed\/live/)[1]);
+  assert.ok(snapshots.has(pk), `scoring log source game ${pk} must be on the official schedule`);
+}
 for (const card of feedCards) {
   const heading = card.querySelector('strong')?.textContent.trim() ?? '';
   const [awayAbbr, homeAbbr] = heading.split(' @ ');
@@ -151,33 +172,29 @@ for (const card of feedCards) {
   );
 }
 
-// ------------------------------------------- event times: payload, newest first
-// Every row must carry the *event's* time from the official payload, and the
-// list must be ordered newest event first. The timestamp shown is generated
-// from the payload's `about.startTime` / `about.endTime`; the row's `title`
-// carries that ISO instant so the order can be checked without re-deriving it
-// from a locale-formatted clock.
-const rowTimes = feedCards.map((card, i) => {
-  const when = card.querySelector('.when');
-  assert.ok(when, `feed row ${i} carries no event-time label`);
-  const iso = (when.getAttribute('title') || '').match(/(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/);
-  assert.ok(iso, `feed row ${i} event-time label has no ISO instant: "${when.getAttribute('title')}"`);
-  assert.match(when.textContent, /\d{1,2}:\d{2}:\d{2}/, `feed row ${i} must show the event time to the second`);
-  return { ms: Date.parse(iso[1]), text: when.textContent.trim() };
-});
-for (let i = 1; i < rowTimes.length; i += 1) {
-  assert.ok(
-    rowTimes[i - 1].ms >= rowTimes[i].ms,
-    `feed rows are out of event-time order at row ${i}: "${rowTimes[i - 1].text}" then "${rowTimes[i].text}"`
-  );
-}
-console.log(`Verified event-time order across ${rowTimes.length} Replay Feed row(s), newest first`);
-
-// Payload internals are not user-facing text on a card.
-const feedText = doc.getElementById('feed-list')?.textContent ?? '';
-for (const forbidden of [/Official payload/i, /challengeTeamId/i, /inProgress/i,
-  /Before-review score was not observed/i, /\bcode M[A-Z]\b/]) {
-  assert.doesNotMatch(feedText, forbidden, `Replay Feed card leaks payload internals: ${forbidden}`);
+// Event-time labels must come verbatim from the matching official play, and
+// rendered rows must be newest event first. Unknown event times sort after
+// timestamped rows instead of falling back to retrieval time.
+let priorEventTime = Infinity;
+let unknownTimeSeen = false;
+for (const card of feedCards) {
+  const timeText = [...card.querySelectorAll('.muted.small')]
+    .map((node) => node.textContent.trim())
+    .find((text) => text.startsWith('Event time:'));
+  if (!timeText) {
+    unknownTimeSeen = true;
+    continue;
+  }
+  assert.equal(unknownTimeSeen, false, 'timestamped rows must precede rows without event time');
+  const timestamp = timeText.slice('Event time:'.length).trim();
+  const gamePk = Number(card.querySelector('a[href*="game.html?gamePk="]')?.getAttribute('href')
+    .match(/gamePk=(\d+)/)?.[1]);
+  assert.ok(eventTimesByGame.get(gamePk)?.has(timestamp),
+    `event timestamp ${timestamp} must match an about.endTime/startTime from official feed ${gamePk}`);
+  const parsed = Date.parse(timestamp);
+  assert.ok(Number.isFinite(parsed), `event timestamp ${timestamp} must parse`);
+  assert.ok(parsed <= priorEventTime, 'Replay Feed rows must be ordered by event time, newest first');
+  priorEventTime = parsed;
 }
 
 // ------------------------------------------------------- counters: exact match
@@ -231,6 +248,7 @@ const summaryLabels = [
   'ABS Challenges',
   'Under Review',
   'Runs at Risk',
+  'Official Scoring Pending',
   '✏️ Scoring Changes',
   'Flagged',
 ];
@@ -243,14 +261,11 @@ const shownReviews = statBoxes.get('Reviews & Challenges');
 const shownAbs = statBoxes.get('ABS Challenges');
 const shownActive = statBoxes.get('Under Review');
 const shownRisk = statBoxes.get('Runs at Risk');
-// The All tab excludes ABS rows by design, so the rendered All-tab rows are the
-// Reviews & Challenges total minus the ABS ones it hides.
+// The alert feed excludes ABS, scorer-pending, scoring-change and irregularity
+// records; its All tab therefore matches the non-ABS review/challenge count.
 const allTabRows = feedCards.length;
-assert.equal(
-  allTabRows,
-  Math.max(shownReviews - shownAbs, shownRisk, shownActive),
-  'All-tab row count must equal the larger of (non-ABS review events, runs-at-risk, under-review)'
-);
+assert.equal(allTabRows, shownReviews,
+  'All-tab alert rows must match the non-ABS review/challenge total');
 
 // ------------------------------------ every row links to its game and its source
 for (const card of feedCards) {
@@ -286,7 +301,7 @@ for (const row of doc.querySelectorAll('.active-row')) {
 const tabFilters = [...doc.querySelectorAll('#feed-tabs button')].map((b) => b.dataset.tab);
 assert.deepEqual(
   tabFilters,
-  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'scoring_change', 'irregularity'],
+  ['all', 'abs', 'challenge', 'review', 'boundary', 'active', 'risk', 'irregularity'],
   'Replay Feed filter tabs changed'
 );
 assert.equal(

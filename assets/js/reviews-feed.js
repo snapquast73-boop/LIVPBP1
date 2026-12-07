@@ -3,24 +3,12 @@
  *
  * One scan:
  *   1. GET /api/v1/schedule  (hydrate=team,review)   → slate + manager counters
- *   2. for every game that can still produce events:
+ *   2. for every game that is not Preview:
  *        GET /api/v1.1/game/{gamePk}/feed/live?fields=…
  *      (the `fields` projection keeps the per-game payload small while still
  *       carrying reviewDetails, absChallenges and the play list)
  *   3. parse reviews + pending rulings, diff play snapshots for scoring changes
- *   4. merge into the persistent feed log, mirror the official-scoring rows
- *      into their own log (assets/js/feed-log-scoring.js) and re-render
- *
- * Ordering: every row is stamped with the *event's* time from the payload
- * (`about.startTime` / `about.endTime`) and the list is sorted by
- * assets/js/feed-order.js — newest event at the top. A row is never re-ordered
- * because a poll happened to observe it later, which is what used to make the
- * list jump around.
- *
- * Latency: live games are scanned every 4 s (the game page polls one feed at
- * 3 s), the slate is fetched in small staggered batches, the feed is read
- * straight from the MLB StatsAPI with cache-busting, and the poll resumes
- * immediately when the tab becomes visible again.
+ *   4. merge into the persistent feed log and re-render
  *
  * Everything shown is read from the official payload. Anything the payload does
  * not support is marked "not observed" / "pending" or surfaced as an
@@ -29,13 +17,17 @@
 (function (global) {
   'use strict';
 
-  // Alert path: scan as fast as is polite. 4 s while any game is Live; a Final
-  // game keeps being re-scanned every 2 min so a post-game official scoring
-  // change is still caught; 30 s when the whole slate is idle.
+  // Five-second live cadence is an app polling target, not an MLB delivery SLA.
+  // MLB's HTTP 429 quiet window always overrides it.
+  // 4 s while any game is live: the fastest cadence this client asks for. It is
+  // a polling target, not a claim about MLB's own delivery speed; the HTTP 429
+  // quiet window always overrides it. Final games are re-read every 2 min so a
+  // post-game official scoring change is still seen; 30 s is the idle pace.
   var LIVE_SCAN_MS = 4000;
-  var IDLE_SCAN_MS = 30000;
   var FINAL_SCAN_MS = 120000;
   var MAX_IN_FLIGHT = 4;
+  var IDLE_SCAN_MS = 30000;
+  var SOUND_COOLDOWN_MS = 2500;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
   // returns `"reviewDetails": {}` — the object arrives empty and every row collapses
@@ -69,15 +61,16 @@
   var scanTimer = null;
   var ticker = null;
   var countdown = 0;
+  var scoringLogTab = 'all';
   var scanning = false;
   var latestScan = 0;
-  var soundOn = false; // mirrors AlertSound; see bindControls()
+  var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
-  var seenIds = {};
-  var firstSeenIds = {};
+  var lastChimeAt = 0;
+  var lastAlertAt = 0;
+  var seenEntries = {};
+  var audioCtx = null;
   var registryReady = Promise.resolve();
-  var feedScannedAt = {};   // gamePk -> ms of the last successful feed fetch
-  var lastAlert = { at: 0, count: 0, label: '' };
 
   function init() {
     var params = new URLSearchParams(window.location.search);
@@ -95,7 +88,6 @@
       if (FeedLog.isServerAvailable()) attachStream();
     });
     rebuildSeen();
-    soundOn = AlertSound.isEnabled();
     syncDateUI();
     bindControls();
     renderAll();
@@ -122,12 +114,8 @@
   }
 
   function rebuildSeen() {
-    seenIds = {};
-    firstSeenIds = {};
-    (log.entries || []).forEach(function (row) {
-      seenIds[row.id] = true;
-      if (row.firstSeen) firstSeenIds[row.id] = row.firstSeen;
-    });
+    seenEntries = {};
+    (log.entries || []).forEach(function (row) { seenEntries[row.id] = row; });
   }
 
   function syncDateUI() {
@@ -172,34 +160,27 @@
     var notifyBtn = document.getElementById('notify-toggle-btn');
     var refreshBtn = document.getElementById('refresh-btn');
 
-    var testBtn = document.getElementById('sound-test-btn');
-
     function paintButtons() {
-      soundOn = AlertSound.isEnabled();
       if (soundBtn) soundBtn.textContent = soundOn ? '🔊 Sound On' : '🔇 Sound Off';
       if (notifyBtn) notifyBtn.textContent = notifyOn ? '🔴 Run Alerts On' : '⚪ Run Alerts Off';
       if (soundBtn) soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
       if (notifyBtn) notifyBtn.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
-      if (testBtn) testBtn.disabled = false;
     }
     paintButtons();
-    AlertSound.onChange(paintButtons);
 
-    if (soundBtn) {
-      soundBtn.addEventListener('click', function () {
-        // The click is both the audio unlock and the preview: enabling sound
-        // plays the same 3 s raindrop every alert uses, so "is it working?" is
-        // answered immediately.
-        AlertSound.toggle();
-        paintButtons();
-      });
-    }
+    var testBtn = document.getElementById('sound-test-btn');
     if (testBtn) {
       testBtn.addEventListener('click', function () {
-        var played = AlertSound.play({ preview: true });
-        setStatus(played
-          ? 'Alert sound test — the same 3 s raindrop plays for each new feed event.'
-          : 'This browser blocked audio; click anywhere on the page, then test again.');
+        chime(true); // force a preview, independent of the on/off state
+        setStatus('Alert sound test — this is the sound every new feed event plays.');
+      });
+    }
+    if (soundBtn) {
+      soundBtn.addEventListener('click', function () {
+        soundOn = !soundOn;
+        localStorage.setItem('livpbp_sound', soundOn ? '1' : '0');
+        if (soundOn) chime(true); // user gesture: preview and unlock the audio context
+        paintButtons();
       });
     }
     if (notifyBtn) {
@@ -218,9 +199,48 @@
 
   /* ---------------------------------------------------------------- sound */
 
-  /** One 3 s raindrop per new feed row (assets/js/alert-sound.js). */
-  function chime() {
-    return AlertSound.play();
+  /** A soft three-second rain-drop chime made with WebAudio, no audio asset. */
+  function chime(forcePreview) {
+    if (!soundOn) return;
+    var now = Date.now();
+    if (!forcePreview && now - lastChimeAt < SOUND_COOLDOWN_MS) return;
+    lastChimeAt = now;
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var ctx = audioCtx;
+      var start = ctx.currentTime;
+      [0, 0.32, 0.68].forEach(function (offset, i) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(1046 - i * 92, start + offset);
+        osc.frequency.exponentialRampToValueAtTime(740 - i * 48, start + offset + 0.3);
+        gain.gain.setValueAtTime(0.0001, start + offset);
+        gain.gain.exponentialRampToValueAtTime(0.045, start + offset + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.85);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start + offset);
+        osc.stop(start + offset + 0.9);
+      });
+      [659.25, 880].forEach(function (freq, i) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        var at = start + 1.05 + i * 0.25;
+        gain.gain.setValueAtTime(0.0001, at);
+        gain.gain.exponentialRampToValueAtTime(0.055, at + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.75);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(at);
+        osc.stop(at + 1.8);
+      });
+    } catch (err) {
+      console.warn('ReplayFeed: chime unavailable', err);
+    }
   }
 
   function notify(title, body) {
@@ -233,32 +253,26 @@
     }
   }
 
-  /* -------------------------------------------------------------- latency */
+  /* ------------------------------------------------------------------ scan */
 
-  /**
-   * The slate itself changes state rarely (Preview → Live → Final). Re-request
-   * it only when the previous answer is older than this window; between those
-   * requests the loop goes straight to the game feeds, which is where the alert
-   * latency actually lives.
-   */
   var SCHEDULE_TTL_MS = 12000;
-  var lastSchedule = { at: 0, date: '', games: [] };
+  var cachedSlate = [];
+  var cachedSlateAt = 0;
+  var cachedSlateDate = '';
 
   function slateIsFresh() {
-    return lastSchedule.date === currentDate &&
-      (Date.now() - lastSchedule.at) < SCHEDULE_TTL_MS &&
-      lastSchedule.games.length > 0;
+    return cachedSlateDate === currentDate && cachedSlate.length > 0 &&
+      (Date.now() - cachedSlateAt) < SCHEDULE_TTL_MS;
   }
 
-  /** Round-trip times of recent feed reads, shown in the status line. */
+  /**
+   * Fetch the scanned game feeds inside a small concurrency window: a 15-game
+   * slate neither fires 15 simultaneous requests (which the API may throttle)
+   * nor serialises into one slow round trip per game. Recent round trips are
+   * kept so the status line can report the fastest one.
+   */
   var feedLatency = [];
 
-  /**
-   * Fetch a list of game feeds with a small concurrency window, so a 15-game
-   * slate does not fire 15 simultaneous requests (which the API may throttle)
-   * but also does not serialise them into one slow round trip every game.
-   * Each promise resolves to the payload or null; order matches `gamePks`.
-   */
   function fetchFeeds(gamePks) {
     var results = new Array(gamePks.length);
     var next = 0;
@@ -266,21 +280,14 @@
       if (next >= gamePks.length) return Promise.resolve();
       var i = next;
       next += 1;
-      var gamePk = gamePks[i];
       var startedAt = Date.now();
-      return MLBAPI.getGameLive(gamePk, { fields: FEED_FIELDS, retries: 0, timeout: 8000 })
+      return MLBAPI.getGameLive(gamePks[i], { fields: FEED_FIELDS, retries: 0, timeout: 8000 })
         .then(function (feed) {
           results[i] = feed;
-          feedScannedAt[String(gamePk)] = Date.now();
-          feedLatency.push({ at: Date.now(), ms: Date.now() - startedAt });
+          feedLatency.push(Date.now() - startedAt);
           if (feedLatency.length > 40) feedLatency.shift();
         })
-        .catch(function (err) {
-          results[i] = null;
-          if (MLBAPI.quietRemainingMs() <= 0) {
-            console.warn('ReplayFeed: feed ' + gamePk + ' unavailable', err.message);
-          }
-        })
+        .catch(function () { results[i] = null; })
         .then(worker);
     }
     var workers = [];
@@ -288,9 +295,12 @@
     return Promise.all(workers).then(function () { return results; });
   }
 
-  /* ------------------------------------------------------------------ scan */
+  function fastestFeedMs() {
+    if (!feedLatency.length) return NaN;
+    return Math.min.apply(null, feedLatency);
+  }
 
-  function scheduleNextScan(games, overrideMs) {
+  function scheduleNextScan(games) {
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     if (ticker) { clearInterval(ticker); ticker = null; }
     var live = (games || []).some(function (g) {
@@ -300,10 +310,8 @@
       return g.status && g.status.abstractGameState === 'Final';
     });
     // A finished game is still re-read: MLB edits official scoring after the
-    // final out, and that is exactly the change the scoring log must capture.
-    var delay = Number.isFinite(overrideMs)
-      ? overrideMs
-      : (live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS));
+    // final out, which is exactly the change the scoring log must capture.
+    var delay = live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS);
     countdown = Math.round(delay / 1000);
     paintCountdown();
     ticker = setInterval(function () {
@@ -325,19 +333,21 @@
     var dateAtScan = currentDate;
     setStatus('Scanning games for reviews & challenges…');
 
-    var slate;
-    if (slateIsFresh()) {
-      slate = Promise.resolve(lastSchedule.games);
-    } else {
-      slate = registryReady.then(function () {
+    // The slate changes state rarely (Preview → Live → Final), so it is cached
+    // for 12 s: between those requests the loop goes straight to the game
+    // feeds, which is where alert latency actually lives.
+    var slate = slateIsFresh()
+      ? Promise.resolve(cachedSlate)
+      : registryReady.then(function () {
         return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
       }).then(function (sched) {
         var dates = sched.dates || [];
         var games = dates.length ? (dates[0].games || []) : [];
-        lastSchedule = { at: Date.now(), date: currentDate, games: games };
+        cachedSlate = games;
+        cachedSlateAt = Date.now();
+        cachedSlateDate = currentDate;
         return games;
       });
-    }
 
     slate
       .then(function (games) {
@@ -366,9 +376,7 @@
         });
         renderAll();
         setStatus('Error scanning schedule: ' + err.message);
-        // Retry quickly, but keep the pace bounded: a failing request should not
-        // cost the feed a full idle interval, yet a failing API should also not
-        // be hit every 4 s forever.
+        // Retry soon, but not in a tight loop against a failing API.
         scheduleNextScan([{ status: { abstractGameState: 'Live' } }], 15000);
       })
       .then(function () { scanning = false; });
@@ -379,8 +387,6 @@
     var irregularities = [];
     var snapshotNext = {};
     var ripples = [];
-    var observedAt = new Date().toISOString();
-    var observedMs = Date.parse(observedAt);
 
     // A feed that could not be fetched is *not* evidence that the game had no
     // reviews, so the totals below cannot be presented as complete.
@@ -399,7 +405,7 @@
       var snap = Reviews.snapshotPlays(feed);
       var prev = (log.snapshots && log.snapshots[gamePk]) || null;
       if (prev) {
-        var diff = Reviews.diffSnapshots(prev, snap, observedAt);
+        var diff = Reviews.diffSnapshots(prev, snap, new Date().toISOString());
         collected = collected.concat(diff.changes);
         irregularities = irregularities.concat(diff.irregularities);
       }
@@ -413,8 +419,6 @@
           row.gamePk = Number(gamePk);
           row.awayAbbr = snap.awayAbbr;
           row.homeAbbr = snap.homeAbbr;
-          row.timestampBasis = 'reported';
-          row.timestamp = observedAt;
           irregularities.push(row);
         });
       }
@@ -426,38 +430,38 @@
       });
     });
 
-    // A row is "fresh" the first time this browser observes it. The instant is
-    // recorded as `firstSeen` (diagnostics only) and never used for ordering;
-    // the row keeps the event's own payload time.
+    // New events and official review-state transitions are alertable. Poll-only
+    // field changes such as challenge counters do not repeatedly chime.
     var fresh = collected.filter(function (row) {
-      return row && row.id && !seenIds[row.id];
+      if (!row || !row.id) return false;
+      var previous = seenEntries[row.id];
+      if (!previous) return true;
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
+        (previous.inProgress !== row.inProgress || previous.isOverturned !== row.isOverturned ||
+          previous.outcome !== row.outcome || previous.runsAtRisk !== row.runsAtRisk ||
+          JSON.stringify(previous.scoreActual) !== JSON.stringify(row.scoreActual) ||
+          JSON.stringify(previous.possibleAfter) !== JSON.stringify(row.possibleAfter));
     });
-    fresh.forEach(function (row) {
-      seenIds[row.id] = true;
-      if (!row.firstSeen) row.firstSeen = observedMs;
-      firstSeenIds[row.id] = row.firstSeen;
+    collected.forEach(function (row) {
+      if (row && row.id) seenEntries[row.id] = row;
     });
 
-    // Alert on every new row that appears in the feed, except the data-quality
-    // "Flagged" notes, which are diagnostics rather than events.
     var alertable = fresh.filter(function (row) {
-      return row.category !== 'irregularity';
+      // Sound covers the alert categories (including ABS challenges), but the
+      // official-scoring log and data-quality notes remain deliberately quiet.
+      return row.category !== 'scoring_change' && row.category !== 'os_pending' &&
+        row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
-    if (alertable.length) {
+    if (alertable.length || riskNow.length) {
       chime();
-      lastAlert = { at: Date.now(), count: alertable.length, label: alertSummary(alertable) };
+      lastAlertAt = Date.now();
       if (riskNow.length) {
         notify('Runs at risk', riskNow.map(function (r) {
           return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
         }).join('\n'));
       }
     }
-
-    // The official-scoring record lives in its own log, written on every scan
-    // so a pending ruling that later resolves is updated in place and a
-    // scoring change is kept even if the alert feed is filtered or cleared.
-    writeScoringLog(collected);
 
     var merged = FeedLog.mergeLogs(log, {
       v: 1,
@@ -485,56 +489,9 @@
     });
 
     renderAll();
-    var fastest = fastestFeedMs();
     setStatus('Updated ' + new Date().toLocaleTimeString() + ' · Scanned ' +
       scanned + '/' + result.scannable.length + ' game(s)' +
-      (Number.isFinite(fastest) ? ' · newest feed response ' + fastest + ' ms' : '') +
       (MBLAPI_QUIET_TAIL()));
-  }
-
-  /** Short human summary of what just triggered the alert. */
-  function alertSummary(rows) {
-    var byCategory = {};
-    rows.forEach(function (row) {
-      var key = row.category === 'scoring_change' ? 'scoring change'
-        : row.category === 'os_pending' ? 'official scorer pending'
-          : row.category === 'abs' ? 'ABS challenge'
-            : row.category === 'boundary' ? 'boundary call'
-              : 'review';
-      byCategory[key] = (byCategory[key] || 0) + 1;
-    });
-    return Object.keys(byCategory).map(function (k) {
-      return byCategory[k] + ' ' + k + (byCategory[k] === 1 ? '' : 's');
-    }).join(' · ');
-  }
-
-  /** ms between a feed's request start and its response, for the live games. */
-  function fastestFeedMs() {
-    var recent = feedLatency.filter(function (t) { return Date.now() - t.at < 60000; });
-    if (!recent.length) return NaN;
-    return Math.min.apply(null, recent.map(function (t) { return t.ms; }));
-  }
-
-  /**
-   * Mirror official-scoring rows (pending rulings + scoring changes) into the
-   * separate persistent scoring log. Never throws into the alert path: a
-   * storage quota error must not stop the feed from rendering.
-   */
-  function writeScoringLog(rows) {
-    try {
-      var scoringRows = rows.filter(function (row) {
-        return row && row.category === 'scoring_change';
-      });
-      if (!scoringRows.length) return;
-      ScoringLog.record(currentDate, scoringRows);
-      var badge = document.getElementById('scoring-log-count');
-      if (badge) {
-        var stored = ScoringLog.readLocal(currentDate);
-        badge.textContent = stored && stored.rows ? String(stored.rows.length) : '';
-      }
-    } catch (err) {
-      console.warn('ReplayFeed: scoring log write failed', err);
-    }
   }
 
   /* --------------------------------------------------------------- render */
@@ -549,28 +506,46 @@
     }));
   }
 
+  function eventSortValue(row) {
+    if (!row || (row.timestampSource !== 'about.endTime' &&
+      row.timestampSource !== 'about.startTime')) return null;
+    var eventTime = row.timestamp ? Date.parse(row.timestamp) : NaN;
+    return Number.isFinite(eventTime) ? eventTime : null;
+  }
+
+  function newestEventFirst(a, b) {
+    var at = eventSortValue(a);
+    var bt = eventSortValue(b);
+    if (at !== bt) {
+      if (at === null) return 1;
+      if (bt === null) return -1;
+      return bt - at;
+    }
+    // Keep equal-second records in a stable order through refreshes and rescans.
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
   /**
-   * The "last alert" status is its own line, deliberately outside #feed-stats:
-   * that region is read as stat boxes (label + number), and a sentence there
-   * would be misread as a count.
+   * "Last alert" status. Deliberately outside #feed-stats: that region is read
+   * as label+number stat boxes, and a sentence there is misread as a count.
    */
   function renderAlertStatus() {
     var el = document.getElementById('alert-status');
     if (!el) return;
-    if (!lastAlert.at) {
+    if (!lastAlertAt) {
       el.innerHTML = '';
       return;
     }
     el.innerHTML = '<div class="alert-health" role="status">🔔 Last alert ' +
-      UI.esc(FeedOrder.agoText(new Date(lastAlert.at).toISOString())) +
-      ' — ' + UI.esc(lastAlert.label) +
-      (AlertSound.isEnabled() ? '' : ' · sound is off') + '</div>';
+      UI.esc(UI.formatTime(new Date(lastAlertAt).toISOString())) +
+      (soundOn ? '' : ' · sound is off') + '</div>';
   }
 
   function renderAll() {
     renderStats();
-    renderAlertStatus();
     renderTabs();
+    renderScoringLog();
+    renderAlertStatus();
     renderActiveStrip();
     renderBanner();
     renderFeed();
@@ -583,12 +558,16 @@
     if (!el) return;
     var entries = allEntries().filter(function (e) { return e.category !== 'irregularity'; });
     var nonAbs = entries.filter(function (e) {
-      return e.category !== 'abs' && e.category !== 'scoring_change';
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending';
     });
     var abs = entries.filter(function (e) { return e.category === 'abs'; });
-    var active = entries.filter(function (e) { return e.inProgress; });
+    var active = entries.filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    });
     var risk = entries.filter(function (e) { return e.runsAtRisk > 0; });
     var changes = entries.filter(function (e) { return e.category === 'scoring_change'; });
+    var pending = entries.filter(function (e) { return e.category === 'os_pending'; });
     var flagged = allEntries().filter(function (e) { return e.category === 'irregularity'; });
 
     var boxes = [
@@ -596,6 +575,7 @@
       ['ABS Challenges', abs.length],
       ['Under Review', active.length],
       ['Runs at Risk', risk.length],
+      ['Official Scoring Pending', pending.length],
       ['✏️ Scoring Changes', changes.length],
       ['Flagged', flagged.length],
     ];
@@ -605,12 +585,78 @@
         UI.esc(scanHealth.reason.replace(/^(Latest update failed: |Totals incomplete: )/, '')) +
         '</div>'
       : '';
-    if (lastAlert.at) {
-    }
     el.innerHTML = notice + boxes.map(function (b) {
       return '<div class="stat-box"><div class="stat-val">' + b[1] + '</div>' +
         '<div class="stat-lbl">' + UI.esc(b[0]) + '</div></div>';
     }).join('');
+  }
+
+  function eventTimeCell(entry) {
+    if (!entry || !entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<time datetime="' + UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time>';
+  }
+
+  function scoringLogDetail(entry) {
+    if (entry.category === 'os_pending') return UI.esc(entry.reason || entry.label || '');
+    var from = entry.from && entry.from.event;
+    var to = entry.to && entry.to.event;
+    var detail = (from || '') + (from && to ? ' → ' : '') + (to || '');
+    if (hasScore(entry.scoreActual)) {
+      detail += (detail ? ' · ' : '') + 'Score after play ' + fmtScore(entry.scoreActual);
+    }
+    return UI.esc(detail);
+  }
+
+  function renderScoringLog() {
+    var tabs = document.getElementById('scoring-log-tabs');
+    var list = document.getElementById('scoring-log-list');
+    if (!tabs || !list) return;
+    var pending = allEntries().filter(function (e) { return e.category === 'os_pending'; });
+    var changes = allEntries().filter(function (e) { return e.category === 'scoring_change'; });
+    var selected = scoringLogTab === 'pending' ? pending
+      : (scoringLogTab === 'changes' ? changes : pending.concat(changes));
+    var counts = { all: pending.length + changes.length, pending: pending.length, changes: changes.length };
+    var choices = [
+      { id: 'all', label: 'All scoring records' },
+      { id: 'pending', label: 'Official scoring pending' },
+      { id: 'changes', label: 'Scoring changes' },
+    ];
+    tabs.innerHTML = choices.map(function (item) {
+      return '<button class="tab-btn' + (scoringLogTab === item.id ? ' tab-on' : '') +
+        '" data-scoring-tab="' + item.id + '">' + UI.esc(item.label) +
+        ' <span class="muted">' + counts[item.id] + '</span></button>';
+    }).join('');
+    Array.prototype.forEach.call(tabs.querySelectorAll('[data-scoring-tab]'), function (btn) {
+      btn.addEventListener('click', function () {
+        scoringLogTab = btn.dataset.scoringTab;
+        renderScoringLog();
+      });
+    });
+    selected.sort(newestEventFirst);
+    if (!selected.length) {
+      list.innerHTML = '<div class="empty-state">No official scoring records observed for this date. A record is added only when it appears in the MLB live feed.</div>';
+      return;
+    }
+    list.innerHTML = '<div class="scoring-table-wrap"><table class="scoring-table">' +
+      '<thead><tr><th>Event time</th><th>Game / inning</th><th>Record</th><th>Official detail</th><th>Source</th></tr></thead><tbody>' +
+      selected.map(function (entry) {
+        var type = entry.category === 'os_pending' ? 'Pending ruling' : 'Scoring change';
+        var href = entry.gamePk ? '<a href="' + UI.esc(sourceHref(entry.gamePk)) +
+          '" target="_blank" rel="noopener">MLB feed</a>' : '';
+        var inning = UI.inningLabel(entry.inning, entry.halfInning);
+        return '<tr><td>' + eventTimeCell(entry) + '</td><td>' +
+          UI.esc((entry.awayAbbr || '') + (entry.awayAbbr && entry.homeAbbr ? ' @ ' : '') +
+            (entry.homeAbbr || '')) + (inning ? '<div class="muted small">' + UI.esc(inning) + '</div>' : '') +
+          '</td><td>' + UI.esc(type) + '</td><td>' + scoringLogDetail(entry) +
+          '</td><td>' + href + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
   }
 
   var TABS = [
@@ -621,7 +667,6 @@
     { id: 'boundary', label: 'Boundary Calls' },
     { id: 'active', label: 'Under Review' },
     { id: 'risk', label: '⚠️ Runs at Risk' },
-    { id: 'scoring_change', label: '✏️ Scoring Changes' },
     { id: 'irregularity', label: 'Flagged' },
   ];
 
@@ -644,7 +689,9 @@
   function renderActiveStrip() {
     var el = document.getElementById('active-strip');
     if (!el) return;
-    var active = FeedOrder.sortRows(allEntries().filter(function (e) { return e.inProgress; }));
+    var active = allEntries().filter(function (e) {
+      return e.inProgress && e.category !== 'os_pending' && e.category !== 'scoring_change';
+    }).sort(newestEventFirst);
     if (!active.length) {
       el.innerHTML = '';
       return;
@@ -655,8 +702,6 @@
         return '<div class="active-row">' +
           '<strong>' + UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr) + '</strong> · ' +
           UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' + UI.esc(e.label) +
-          (FeedOrder.eventTime(e).iso
-            ? ' · 🕒 ' + UI.esc(FeedOrder.clockText(FeedOrder.eventTime(e).iso)) : '') +
           (e.countersSummary ? ' <span class="muted">(' + UI.esc(e.countersSummary) + ')</span>' : '') +
           ' · <a href="game.html?gamePk=' + encodeURIComponent(e.gamePk) + '">Open game →</a>' +
           (e.gamePk ? ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
@@ -668,9 +713,9 @@
   function renderBanner() {
     var el = document.getElementById('banner');
     if (!el) return;
-    var atRisk = FeedOrder.sortRows(allEntries().filter(function (e) {
+    var atRisk = allEntries().filter(function (e) {
       return e.inProgress && e.runsAtRisk > 0;
-    }));
+    });
     if (!atRisk.length) {
       el.innerHTML = '';
       return;
@@ -685,55 +730,51 @@
       }).join(' | ') + '</div>';
   }
 
+  function hasScore(score) {
+    return !!score && (typeof score.away === 'number' || typeof score.home === 'number');
+  }
+
   function fmtScore(score) {
-    if (!score || (score.away === null && score.home === null)) return '—';
-    return (score.away === null ? '—' : score.away) + '–' + (score.home === null ? '—' : score.home);
+    if (!hasScore(score)) return '—';
+    return (typeof score.away === 'number' ? score.away : '—') + '–' +
+      (typeof score.home === 'number' ? score.home : '—');
   }
 
   function matchesTab(e) {
     if (currentTab === 'all') {
-      // Uploaded README, verbatim: "**All** (every category except ABS pitch
-      // challenges …)"; ABS has its own tab and its own counter. Session 9a7095ef
-      // flagged PR #27 for deviating from that text — the deviation was reverted,
-      // see COORDINATION.md. Data-quality notes stay on the "Flagged" tab.
-      return e.category !== 'abs' && e.category !== 'irregularity';
+      // ABS, official-scoring records, and data-quality notes each have their
+      // own section; keep the main alert stream focused on review/challenge rows.
+      return e.category !== 'abs' && e.category !== 'scoring_change' &&
+        e.category !== 'os_pending' && e.category !== 'irregularity';
     }
-    if (currentTab === 'active') return e.inProgress === true;
-    if (currentTab === 'risk') return e.runsAtRisk > 0;
+    if (currentTab === 'active') return e.inProgress === true &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
+    if (currentTab === 'risk') return e.runsAtRisk > 0 &&
+      e.category !== 'os_pending' && e.category !== 'scoring_change';
     if (currentTab === 'irregularity') return e.category === 'irregularity';
     return e.category === currentTab;
   }
 
-  /**
-   * The tracker shows official values only.
-   *
-   * No payload fields, codes, ids or review internals are printed here ("code
-   * MC", "challengeTeamId 140", "inProgress false" were noise, not information),
-   * and the explanation of a missing before-score is never a tracker row — the
-   * row simply reads "not observed" and any longer note stays out of the card.
-   */
   function trackerHtml(e) {
     if (e.category === 'scoring_change') {
-      return '<div class="tracker">' +
+      var changeRows = [
         '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
-          UI.esc((e.from && e.from.event) || '—') + '</span></div>' +
+          UI.esc(e.from && e.from.event) + '</span></div>',
         '<div class="tracker-row"><span class="stat-lbl">Final ruling</span><span>' +
-          UI.esc((e.to && e.to.event) || '—') + '</span></div>' +
-        '<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
-          UI.esc(fmtScore(e.scoreActual)) + '</span></div>' +
-        '</div>';
+          UI.esc(e.to && e.to.event) + '</span></div>',
+      ];
+      if (hasScore(e.scoreActual)) {
+        changeRows.push('<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
+          UI.esc(fmtScore(e.scoreActual)) + '</span></div>');
+      }
+      return '<div class="tracker">' + changeRows.join('') + '</div>';
     }
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
+    // A current snapshot cannot establish that the pre-review score was
+    // captured before the ruling, so omit it rather than imply observation.
     var rows = [];
-    if (Reviews.hasScore(e.scoreBefore)) {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc(fmtScore(e.scoreBefore)) + '</span></div>');
-    } else {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Before review</span>' +
-        '<span class="muted">not observed</span></div>');
-    }
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -741,36 +782,22 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span>' +
         '<span class="muted">score impact pending</span></div>');
     }
-    if (Reviews.hasScore(e.scoreActual)) {
+    if (hasScore(e.scoreActual)) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
         UI.esc(fmtScore(e.scoreActual)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
-  }
-
-  /**
-   * "When" line: the event's own payload time, to the second, with how long
-   * ago it happened. It is the event time, not the time this page fetched it.
-   */
-  function whenHtml(e) {
-    var t = FeedOrder.eventTime(e);
-    if (!t.iso) return '';
-    var label = FeedOrder.clockText(t.iso) + ' · ' + FeedOrder.agoText(t.iso);
-    var prefix = t.basis === 'official' ? '' : 'reported ';
-    return '<span class="when' + (t.basis === 'official' ? '' : ' when-soft') + '" title="' +
-      UI.esc(t.basis === 'official'
-        ? 'Official MLB payload time of this play (' + t.iso + ')'
-        : 'Instant the feed learned of this change; the payload carries no separate event time') +
-      '">🕒 ' + UI.esc(prefix + label) + '</span>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
   }
 
   function entryHtml(e) {
     var bits = [];
+    var eventTime = eventTimeCell(e);
     if (e.challengerAbbr) {
       bits.push(e.challengerAbbr + ' ' + (e.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
     if (e.pitchNumber) bits.push('pitch ' + e.pitchNumber + (e.pitchCountBefore ? ' (' + e.pitchCountBefore + ' before)' : ''));
     if (e.countAfter) bits.push('count after ' + e.countAfter.balls + '-' + e.countAfter.strikes);
+    if (typeof e.outsAfter === 'number') bits.push(e.outsAfter + ' out(s) after event');
     if (e.batter && e.batter.name) bits.push(e.batter.name + ' vs ' + (e.pitcher && e.pitcher.name ? e.pitcher.name : ''));
 
     return '<article class="feed-card' + (e.runsAtRisk > 0 ? ' risk' : '') +
@@ -780,13 +807,18 @@
           ? UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr)
           : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
           '<span class="muted"> · ' + UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' +
-          UI.esc(e.label || '') + '</span>' + whenHtml(e) + '</div>' +
+          UI.esc(e.label || '') + '</span>' +
+          (e.timestamp && eventTime ? '<span class="evt-time nowrap">🕒 ' +
+            UI.esc(new Date(e.timestamp).toLocaleTimeString(undefined, {
+              hour: 'numeric', minute: '2-digit', second: '2-digit',
+            })) + '</span>' : '') + '</div>' +
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
           UI.esc(e.outcome || e.label || '') + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(e.description || e.reason || '') + '</div>' +
+      (eventTime ? '<div class="muted small event-time">Event time · ' + eventTime + '</div>' : '') +
       (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
       trackerHtml(e) +
       (e.counterLine ? '<div class="counter-line">' + UI.esc(e.counterLine) + '</div>' : '') +
@@ -798,42 +830,32 @@
     '</article>';
   }
 
+  var lastFeedSignature = '';
+
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
-    // One ordering rule, newest event first (assets/js/feed-order.js).
-    var rows = FeedOrder.sortRows(allEntries().filter(matchesTab));
-    // The signature is scoped to the tab: an empty tab renders its own state and
-    // must still update the guard, otherwise switching back to a populated tab
-    // would be skipped and the empty state would stay on screen.
-    if (!rows.length) {
-      if (lastFeedSignature === currentTab + '::') return;
-      lastFeedSignature = currentTab + '::';
-      el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
-      return;
-    }
+    var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
+    // Scoped to the tab: an empty tab writes its own signature so that
+    // switching back to a populated tab is never skipped.
     var signature = currentTab + '::' + rows.map(function (r) {
       return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' + (r.runsAtRisk || 0);
     }).join(';');
-    if (signature === lastFeedSignature) return; // nothing moved: leave the DOM (and the scroll) alone
+    if (!rows.length) {
+      if (lastFeedSignature === signature) return;
+      lastFeedSignature = signature;
+      el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
+      return;
+    }
+    if (signature === lastFeedSignature) return; // nothing changed: leave the DOM and the scroll alone
     lastFeedSignature = signature;
-    // Rows are inserted, never re-sorted in place, so an open card stays put
-    // unless its own event changed. When the reader is still near the top of
-    // the list a new row must not push the page down, so the scroll offset is
-    // restored; further down the page the reader's position is left alone.
-    var nearTop = window.pageYOffset < 240;
-    var scrollY = window.pageYOffset;
     el.innerHTML = rows.map(entryHtml).join('');
-    if (nearTop && window.pageYOffset !== scrollY) window.scrollTo(0, scrollY);
   }
-
-  var lastFeedSignature = '';
 
   /* ------------------------------------------------------------ date nav */
 
   function goToDate(next) {
     currentDate = next;
-    lastSchedule = { at: 0, date: '', games: [] };
     log = FeedLog.loadDate(currentDate, function (merged) {
       log = merged;
       rebuildSeen();
@@ -854,22 +876,22 @@
   }
 
   global.ReplayFeed = {
-    // Diagnostics hook used by tests/verifiers when a render assertion fails.
-    _debug: function () {
-      return {
-        tab: currentTab,
-        categories: (log.entries || []).map(function (e) { return e.category; }),
-        irregularities: Object.keys(log.irregularities || {}),
-        rendered: document.querySelectorAll('#feed-list .feed-card').length,
-        lastSignature: lastFeedSignature,
-        scanHealth: scanHealth,
-      };
-    },
     prevDay: prevDay,
     nextDay: nextDay,
     today: today,
     pickDate: pickDate,
     chime: chime,
+    // Read-only diagnostics used by the verifiers when a render assertion
+    // fails: which tab is selected, what the log holds, what is on screen.
+    _debug: function () {
+      return {
+        tab: currentTab,
+        scoringLogTab: scoringLogTab,
+        categories: (log.entries || []).map(function (e) { return e.category; }),
+        irregularities: Object.keys(log.irregularities || {}),
+        rendered: document.querySelectorAll('#feed-list .feed-card').length,
+      };
+    },
   };
   document.addEventListener('DOMContentLoaded', init);
 })(window);

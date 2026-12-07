@@ -2,6 +2,7 @@
  * merge helpers (assets/js/feed-log.js + assets/js/reviews.js).
  * Run: node tools/reviews-feed-test.mjs */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createSandbox, loadScripts, readFixture } from './lib/browser-env.mjs';
 
 let passed = 0;
@@ -17,27 +18,14 @@ function check(name, fn) {
 }
 
 const ctx = createSandbox();
-loadScripts(ctx, ['assets/js/ui.js', 'assets/js/feed-order.js', 'assets/js/api.js',
-  'assets/js/reviews.js', 'assets/js/feed-log.js']);
+loadScripts(ctx, ['assets/js/ui.js', 'assets/js/api.js', 'assets/js/reviews.js', 'assets/js/feed-log.js']);
 const FeedLog = ctx.FeedLog;
 const Reviews = ctx.Reviews;
-const Order = ctx.FeedOrder;
 const feed = readFixture('feed-824027.json');
 
-// An official event time is `eventStart`/`eventEnd` (from the payload). A row
-// with only `timestamp` + timestampBasis 'reported' was learned later (a
-// scoring change). The persisted `timestamp` legacy field alone is not an
-// event time any more — that is precisely the ambiguity this suite guards.
-function row(id, time, extra) {
-  return Object.assign({
-    id,
-    eventStart: time,
-    eventEnd: time,
-    timestampBasis: 'official',
-    timestamp: time,
-    category: 'challenge',
-    label: 'Manager Challenge',
-  }, extra || {});
+function row(id, timestamp, extra) {
+  return Object.assign({ id, timestamp, timestampSource: timestamp ? 'about.endTime' : null,
+    category: 'challenge', label: 'Manager Challenge' }, extra || {});
 }
 
 check('normalize drops malformed rows and sorts newest first', () => {
@@ -57,6 +45,44 @@ check('normalize drops malformed rows and sorts newest first', () => {
   assert.equal(log.v, 1);
 });
 
+check('legacy retrieval-only rows are not treated as official event times', () => {
+  const legacy = row('legacy', '2026-06-01T14:00:00Z', {
+    observedAt: '2026-06-01T14:00:00Z', timestampSource: null,
+  });
+  const current = row('current', '2026-06-01T12:00:00Z');
+  const log = FeedLog.normalize({ v: 1, date: '2026-06-01', entries: [legacy, current] }, '2026-06-01');
+  assert.equal(log.entries[0].id, 'current');
+  assert.equal(log.entries[1].id, 'legacy');
+});
+
+check('event time, not retrieval time, controls feed order', () => {
+  const log = FeedLog.normalize({
+    v: 1, date: '2026-06-01',
+    entries: [
+      row('retrieved-later', '2026-06-01T10:00:00Z', { observedAt: '2026-06-01T12:00:00Z' }),
+      row('happened-later', '2026-06-01T11:00:00Z', { observedAt: '2026-06-01T11:01:00Z' }),
+      row('no-event-time', null, { observedAt: '2026-06-01T12:30:00Z' }),
+    ],
+  }, '2026-06-01');
+  assert.deepEqual(log.entries.map((entry) => entry.id), [
+    'happened-later', 'retrieved-later', 'no-event-time',
+  ]);
+});
+
+check('duplicate event updates prefer the latest observed payload without changing event order', () => {
+  const log = FeedLog.mergeLogs(
+    { v: 1, date: '2026-06-01', entries: [row('review', '2026-06-01T10:00:00Z', {
+      observedAt: '2026-06-01T10:00:01Z', outcome: 'Under Review',
+    })] },
+    { v: 1, date: '2026-06-01', entries: [row('review', '2026-06-01T10:00:00Z', {
+      observedAt: '2026-06-01T10:02:00Z', outcome: 'Overturned',
+    })] },
+  );
+  assert.equal(log.entries.length, 1);
+  assert.equal(log.entries[0].outcome, 'Overturned');
+  assert.equal(log.entries[0].timestamp, '2026-06-01T10:00:00Z');
+});
+
 check('merge is idempotent and keeps the newest copy of a row', () => {
   const a = FeedLog.normalize({
     v: 1, date: '2026-06-01',
@@ -68,7 +94,7 @@ check('merge is idempotent and keeps the newest copy of a row', () => {
   }, '2026-06-01');
   const merged = FeedLog.mergeLogs(a, b);
   assert.equal(merged.entries.length, 1);
-  assert.equal(merged.entries[0].outcome, 'Overturned', 'newest state of the row wins');
+  assert.equal(merged.entries[0].outcome, 'Overturned');
   const again = FeedLog.mergeLogs(merged, merged);
   assert.equal(again.entries.length, 1);
 });
@@ -103,6 +129,43 @@ check('review entries survive a JSON round-trip intact (refresh restores rows)',
   assert.equal(JSON.stringify(restoredIds), JSON.stringify(items.map((e) => e.id).sort()));
 });
 
+check('review timestamps use official play time and missing prior score stays unknown', () => {
+  const items = Reviews.extractGameReviews(feed);
+  const firstPlayReview = items.find((entry) => entry.atBatIndex === 0);
+  assert.equal(firstPlayReview.timestamp, feed.liveData.plays.allPlays[0].about.endTime);
+  assert.equal(firstPlayReview.timestampSource, 'about.endTime');
+  assert.equal(JSON.stringify(firstPlayReview.scoreBefore), JSON.stringify({ away: null, home: null }));
+  assert.ok(firstPlayReview.observedAt);
+  assert.notEqual(firstPlayReview.timestamp, firstPlayReview.observedAt);
+
+  const withoutEventTime = JSON.parse(JSON.stringify(feed));
+  delete withoutEventTime.liveData.plays.allPlays[0].about.endTime;
+  delete withoutEventTime.liveData.plays.allPlays[0].about.startTime;
+  const gameDate = withoutEventTime.gameData.gameDate;
+  assert.ok(gameDate, 'fixture has a game-date value to prove it is not used as play time');
+  const unknownTime = Reviews.extractGameReviews(withoutEventTime)
+    .find((entry) => entry.atBatIndex === 0);
+  assert.equal(unknownTime.timestamp, null);
+  assert.equal(unknownTime.timestampSource, null);
+});
+
+check('scoring records render in a dedicated persistent log, outside alert filters', () => {
+  const source = readFileSync(new URL('../assets/js/reviews-feed.js', import.meta.url), 'utf8');
+  assert.match(source, /function renderScoringLog\(\)/);
+  assert.match(source, /currentTab === 'all'[\s\S]*category !== 'scoring_change'[\s\S]*category !== 'os_pending'/);
+  assert.doesNotMatch(source, /id: 'official_scoring'/);
+  assert.match(source, /scoringLogTab === 'pending'[\s\S]*scoringLogTab === 'changes'/);
+});
+
+check('alert sound includes ABS events but excludes official-scoring records', () => {
+  const source = readFileSync(new URL('../assets/js/reviews-feed.js', import.meta.url), 'utf8');
+  const alertable = source.match(/var alertable = fresh\.filter\(function \(row\) \{([\s\S]*?)\n    \}\);/);
+  assert.ok(alertable, 'alertable event filter exists');
+  assert.match(alertable[1], /category !== 'scoring_change'/);
+  assert.match(alertable[1], /category !== 'os_pending'/);
+  assert.doesNotMatch(alertable[1], /category !== 'abs'/);
+});
+
 check('snapshots from one game do not collide with another game', () => {
   const snapA = Reviews.snapshotPlays(feed);
   const feedB = JSON.parse(JSON.stringify(feed));
@@ -114,87 +177,6 @@ check('snapshots from one game do not collide with another game', () => {
   assert.equal(Object.keys(store).length, 2);
   const diff = Reviews.diffSnapshots(store['555'], snapB);
   assert.equal(diff.changes.length, 0);
-});
-
-/* ------------------------------------------------ ordering (feed-order.js) */
-
-check('rows are ordered by event time, not by when they were observed', () => {
-  // 7:31 PM play observed at 7:44 PM must not jump above a 7:40 PM play.
-  const play = row('play-731', '2026-06-01T23:31:00.000Z');
-  const observation = {
-    id: 'change-744',
-    timestampBasis: 'reported',
-    timestamp: '2026-06-01T23:44:00.000Z',
-    category: 'scoring_change',
-    label: 'Official Scoring Change',
-  };
-  const later = row('play-740', '2026-06-01T23:40:00.000Z');
-  const sorted = Order.sortRows([observation, play, later]).map((r) => r.id);
-  assert.equal(JSON.stringify(sorted), JSON.stringify(['play-740', 'play-731', 'change-744']));
-});
-
-check('official event time always outranks a reported (observed) time', () => {
-  const official = row('a', '2026-06-01T20:00:00.000Z');
-  const reported = {
-    id: 'b', timestampBasis: 'reported', timestamp: '2026-06-01T22:00:00.000Z',
-    category: 'scoring_change',
-  };
-  assert.equal(Order.sortRows([reported, official])[0].id, 'a');
-  assert.equal(Order.isOfficialTime(official), true);
-  assert.equal(Order.isProvisional(reported), true);
-});
-
-check('a later plate appearance sorts above an earlier one in the same game', () => {
-  const sameClock = '2026-06-01T23:45:00.000Z'; // payload clock resolution tie
-  const a = row('atbat-4', sameClock, { gamePk: 824027, atBatIndex: 4, playAnchored: true });
-  const b = row('atbat-5', sameClock, { gamePk: 824027, atBatIndex: 5, playAnchored: true });
-  assert.equal(Order.sortRows([a, b])[0].id, 'atbat-5');
-});
-
-check('re-observing a scoring change does not move it up the list', () => {
-  const first = {
-    id: '824027:12:score', category: 'scoring_change', timestampBasis: 'reported',
-    timestamp: '2026-06-01T23:20:00.000Z', firstSeen: Date.parse('2026-06-01T23:20:00.000Z'),
-  };
-  const laterPoll = Object.assign({}, first, {
-    timestamp: '2026-06-01T23:59:00.000Z', firstSeen: Date.parse('2026-06-01T23:59:00.000Z'),
-  });
-  const merged = Order.mergeRow(first, laterPoll);
-  assert.equal(merged.timestamp, '2026-06-01T23:20:00.000Z', 'the event keeps its original time');
-  assert.equal(merged.firstSeen, Date.parse('2026-06-01T23:20:00.000Z'), 'firstSeen is never overwritten');
-});
-
-check('two rows with no time at all still have a stable order', () => {
-  const x = { id: 'x', category: 'irregularity' };
-  const y = { id: 'y', category: 'irregularity' };
-  const firstRender = Order.sortRows([x, y]).map((r) => r.id).join(',');
-  const secondRender = Order.sortRows([y, x]).map((r) => r.id).join(',');
-  assert.equal(firstRender, secondRender);
-});
-
-check('the parser stamps review rows with the payload play clock', () => {
-  const items = Reviews.extractGameReviews(feed);
-  for (const item of items) {
-    assert.equal(item.timestampBasis, 'official', item.id);
-    assert.equal(item.timestamp, item.eventStart || item.eventEnd);
-    assert.match(item.eventStart, /^2026-06-0\dT/);
-  }
-  // The first plate appearance of a game has no earlier play: the before-score
-  // was never observed and must not be reported as 0-0.
-  const firstPlay = Reviews.extractPendingRulings(feed);
-  assert.ok(Array.isArray(firstPlay));
-});
-
-check('an unobserved before-score is null, not a made-up 0-0', () => {
-  const f = JSON.parse(JSON.stringify(feed));
-  const review = JSON.parse(JSON.stringify(f.plays || {}));
-  void review;
-  const only = { gameData: f.gameData, liveData: { plays: { allPlays: [f.liveData.plays.allPlays[1]] } } };
-  only.liveData.plays.allPlays[0].reviewDetails = f.liveData.plays.allPlays[1].reviewDetails;
-  const entry = Reviews.extractGameReviews(only)[0];
-  assert.equal(entry.scoreBefore.away, null);
-  assert.equal(entry.scoreBefore.home, null);
-  assert.equal(Reviews.hasScore(entry.scoreBefore), false);
 });
 
 console.log('\nreviews-feed-test: ' + passed + ' checks passed');

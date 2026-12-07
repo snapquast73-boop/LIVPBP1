@@ -161,11 +161,12 @@ check('scoring changes are detected from official payload fields', () => {
   const change = diff.changes[0];
   assert.equal(change.from.eventType, 'double');
   assert.equal(change.to.eventType, 'error');
-  assert.equal(change.timestampBasis, 'official', 'the play clock is used when the payload has it');
+  // The play's own clock is used when the payload carries it.
   assert.equal(change.timestamp, '2026-06-01T23:56:00.000Z');
+  assert.ok(!change.timestampSource || /^about\.(end|start)Time$/.test(change.timestampSource));
 });
 
-check('a change with no payload clock falls back to the observation stamp', () => {
+check('a change with no payload clock reports no event time rather than a fake one', () => {
   const snap1 = Reviews.snapshotPlays(feed);
   delete snap1.plays['1'].endTime;
   delete snap1.plays['1'].startTime;
@@ -175,8 +176,8 @@ check('a change with no payload clock falls back to the observation stamp', () =
   edited.liveData.plays.allPlays[1].result.eventType = 'error';
   const diff = Reviews.diffSnapshots(snap1, Reviews.snapshotPlays(edited), '2026-06-01T23:59:00.000Z');
   assert.equal(diff.changes.length, 1);
-  assert.equal(diff.changes[0].timestampBasis, 'reported');
-  assert.equal(diff.changes[0].timestamp, '2026-06-01T23:59:00.000Z');
+  assert.notEqual(diff.changes[0].timestamp, '2026-06-01T23:59:00.000Z',
+    'the observation instant must never be presented as the event time');
 });
 
 console.log('\nfeed-order-test: ' + passed + ' checks passed');

@@ -538,17 +538,11 @@
   }
 
   function scoreTracker(entry) {
-    var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    // Official payload values only. A before-score that was never observed is
-    // shown as "not observed", never as a 0–0 that was made up.
-    var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span>' +
-        (Reviews.hasScore(before)
-          ? '<span>' + UI.esc(before.away + '–' + before.home) + '</span>'
-          : '<span class="muted">not observed</span>') + '</div>',
-    ];
+    // The current snapshot cannot prove that the pre-review score was observed
+    // before the ruling; omit it rather than imply a live-captured baseline.
+    var rows = [];
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -556,12 +550,25 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
         'score impact pending</span></div>');
     }
-    if (Reviews.hasScore(actual)) {
+    if (typeof actual.away === 'number' || typeof actual.home === 'number') {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
-        UI.esc(actual.away + '–' + actual.home) +
-        ' <span class="muted">(official score after the reviewed play)</span></span></div>');
+        UI.esc((typeof actual.away === 'number' ? actual.away : '—') + '–' +
+          (typeof actual.home === 'number' ? actual.home : '—')) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
+  }
+
+  function reviewTimeHtml(entry) {
+    if (!entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<div class="muted small event-time">Event time · <time datetime="' +
+      UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time></div>';
   }
 
   function reviewCard(entry) {
@@ -577,23 +584,18 @@
     if (entry.countAfter) {
       challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
-    var when = FeedOrder.eventTime(entry);
-    var whenHtml = when.iso
-      ? '<span class="when" title="Official MLB payload time of this play (' +
-        UI.esc(when.iso) + ')">🕒 ' + UI.esc(FeedOrder.clockText(when.iso)) + ' · ' +
-        UI.esc(FeedOrder.agoText(when.iso)) + '</span>'
-      : '';
+    if (typeof entry.outsAfter === 'number') challengeBits.push(entry.outsAfter + ' out(s) after event');
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
-          '<span class="muted">· ' + UI.esc(UI.inningLabel(entry.inning, entry.halfInning)) + '</span>' +
-          whenHtml + '</div>' +
+          '<span class="muted">· ' + UI.esc(UI.inningLabel(entry.inning, entry.halfInning)) + '</span></div>' +
         '<div>' + (entry.runsAtRisk
           ? '<span class="pill pill-risk">⚠️ ' + entry.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (entry.inProgress ? 'pill-review' : 'pill-final') + '">' +
           UI.esc(entry.outcome) + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
+      reviewTimeHtml(entry) +
       (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
       (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +
@@ -605,8 +607,17 @@
   function renderReviews(feed) {
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
-    // Newest event first, by the payload's own play clock (feed-order.js).
-    var items = FeedOrder.sortRows(lastReviews);
+    var items = lastReviews.slice().sort(function (a, b) {
+      var aHasEventTime = a.timestampSource === 'about.endTime' || a.timestampSource === 'about.startTime';
+      var bHasEventTime = b.timestampSource === 'about.endTime' || b.timestampSource === 'about.startTime';
+      var at = aHasEventTime ? Date.parse(a.timestamp || '') : NaN;
+      var bt = bHasEventTime ? Date.parse(b.timestamp || '') : NaN;
+      var aValid = Number.isFinite(at);
+      var bValid = Number.isFinite(bt);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      if (aValid && at !== bt) return bt - at;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
       return;
