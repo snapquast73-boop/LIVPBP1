@@ -695,6 +695,15 @@ for (const p of [scoreboard, gamePage, reviewsPage, feedPage]) {
 }
 if (failed.length) {
   for (const f of failed) console.error(`\n--- ${f.name}\n${f.err.stack}`);
+  // Publish each failure as a GitHub Actions error annotation. The job log
+  // artifact is not always retrievable, but annotations are part of the check
+  // run's public data — this is what makes a red run diagnosable.
+  for (const f of failed) {
+    const first = String(f.err && f.err.message || f.err).split('\n')[0].slice(0, 300);
+    console.log(`::error title=${f.name.replace(/[%,:\r\n]/g, ' ').slice(0, 120)}::${first}`);
+  }
+  console.log(`::error title=official page check::${failed.length} check(s) failed: ` +
+    failed.map((f) => f.name).join(' | ').slice(0, 300));
   process.exit(1);
 }
 process.exit(0);
