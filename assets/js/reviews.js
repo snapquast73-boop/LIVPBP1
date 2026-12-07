@@ -213,9 +213,22 @@
   }
 
   function scoreBeforePlay(prevPlay) {
-    if (!prevPlay) return { away: 0, home: 0 };
-    var s = scoreFromResult(prevPlay);
-    return { away: s.away === null ? 0 : s.away, home: s.home === null ? 0 : s.home };
+    // Do not turn an unavailable observation into a 0–0 score. The first
+    // returned play may not be the start of the game (for example, a page can
+    // open after the ruling), and missing prior-play totals are unknown.
+    if (!prevPlay) return { away: null, home: null };
+    return scoreFromResult(prevPlay);
+  }
+
+  function eventTime(about) {
+    var value = about && (about.endTime || about.startTime);
+    return typeof value === 'string' && value ? value : null;
+  }
+
+  function eventTimeSource(about) {
+    if (about && typeof about.endTime === 'string' && about.endTime) return 'about.endTime';
+    if (about && typeof about.startTime === 'string' && about.startTime) return 'about.startTime';
+    return null;
   }
 
   function challengerInfo(rd, description, gameData, awayAbbr, homeAbbr) {
@@ -393,7 +406,12 @@
           countersSummary: countersSummary(counters, awayAbbr, homeAbbr),
           counters: counters,
           gameStatus: (gameData.status && gameData.status.detailedState) || '',
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          // `timestamp` is the play's official event time, never the time this
+          // browser happened to retrieve the feed. `observedAt` is diagnostic
+          // metadata only and is not used as a substitute event timestamp.
+          timestamp: eventTime(about),
+          timestampSource: eventTimeSource(about),
+          observedAt: new Date().toISOString(),
         };
 
         if (d.playIndex !== null && d.playIndex !== undefined) {
@@ -464,7 +482,9 @@
             id: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.id) || null,
             name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
           },
-          timestamp: about.endTime || about.startTime || (gameData.gameDate || ''),
+          timestamp: eventTime(about),
+          timestampSource: eventTimeSource(about),
+          observedAt: new Date().toISOString(),
           note: 'A pending official-scorer ruling decides how the play is charged; ' +
             'it never removes a run from the score.',
         });
@@ -511,6 +531,8 @@
         errors: errorRunners,
         inning: about.inning,
         halfInning: about.halfInning,
+        timestamp: eventTime(about),
+        timestampSource: eventTimeSource(about),
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
       };
     });
@@ -557,7 +579,9 @@
           to: { event: after.event, eventType: after.eventType, isOut: after.isOut },
           description: after.description,
           scoreActual: { away: after.awayScore, home: after.homeScore },
-          timestamp: new Date().toISOString(),
+          timestamp: after.timestamp || null,
+          timestampSource: after.timestampSource || null,
+          observedAt: new Date().toISOString(),
           note: 'Observed by diffing consecutive StatsAPI polls; the payload carries no ' +
             'scoring-change marker.',
         });
@@ -577,13 +601,16 @@
           label: 'Payload edit without reclassification',
           detail: 'Description/RBI/score changed with no change to the official ' +
             'classification (' + (before.eventType || '?') + '). Not corrected or hidden.',
-          timestamp: new Date().toISOString(),
+          timestamp: after.timestamp || null,
+          timestampSource: after.timestampSource || null,
+          observedAt: new Date().toISOString(),
         });
       }
     });
 
     Object.keys(prev.plays).forEach(function (key) {
       if (next.plays[key]) return;
+      var before = prev.plays[key];
       irregularities.push({
         id: String(next.gamePk) + ':' + key + ':gone',
         gamePk: next.gamePk,
@@ -593,7 +620,9 @@
         category: 'irregularity',
         label: 'Play disappeared from payload',
         detail: 'Play ' + key + ' was present in the previous poll and is absent now.',
-        timestamp: new Date().toISOString(),
+        timestamp: before.timestamp || null,
+        timestampSource: before.timestampSource || null,
+        observedAt: new Date().toISOString(),
       });
     });
 
