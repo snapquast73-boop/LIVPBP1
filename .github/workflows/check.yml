@@ -2,7 +2,10 @@ name: Check scoreboard
 on:
   pull_request:
   push:
-    branches: [main]
+    # Also on working branches: the page checks are the ones most likely to be
+    # broken by a client change, and a branch that is never checked only moves
+    # the failure into the merge commit.
+    branches: ['main', 'arena/**']
   workflow_dispatch:
   schedule:
     # Upstream contract drift shows up here even with no open pull request.
