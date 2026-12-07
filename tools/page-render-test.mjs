@@ -260,6 +260,13 @@ await run('replay feed tab filters isolate ABS rows', async () => {
   absBtn.dispatchEvent(new page.win.Event('click', { bubbles: true }));
   assert.match(doc.getElementById('feed-list').textContent, /ABS Challenge/,
     'the ABS tab shows the ABS rows');
+  // Switching back must re-render the All rows: an empty tab's state must not
+  // stick (this is the regression the CI page check caught on game 775296).
+  const allBtn = Array.from(doc.querySelectorAll('#feed-tabs .tab-btn'))
+    .find((b) => b.textContent.trim() === 'All');
+  allBtn.dispatchEvent(new page.win.Event('click', { bubbles: true }));
+  assert.ok(doc.querySelectorAll('#feed-list article.feed-card').length >= 1,
+    'returning to the All tab must render its rows again');
   page.win.close();
 });
 
@@ -318,6 +325,25 @@ await run('official scoring page renders its own persistent log', async () => {
     'the scoring page never writes the alert log');
   assert.deepEqual(page.errors.filter((e) => !/feed-log|static hosting/i.test(e)), [],
     'no unexpected page errors');
+  page.win.close();
+});
+
+await run('an empty filter tab does not hide a populated tab', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const doc = page.win.document;
+  const btn = (label) => Array.from(doc.querySelectorAll('#feed-tabs .tab-btn'))
+    .find((b) => b.textContent.trim() === label);
+  const click = (label) => btn(label).dispatchEvent(new page.win.Event('click', { bubbles: true }));
+  // "✏️ Scoring Changes" has no rows for this fixture; visiting it must show
+  // the empty state, and leaving it must bring the All rows straight back.
+  click('✏️ Scoring Changes');
+  assert.equal(doc.querySelectorAll('#feed-list article.feed-card').length, 0);
+  click('All');
+  assert.ok(doc.querySelectorAll('#feed-list article.feed-card').length >= 1,
+    'the All tab must render after an empty tab');
   page.win.close();
 });
 

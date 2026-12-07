@@ -803,11 +803,16 @@
     if (!el) return;
     // One ordering rule, newest event first (assets/js/feed-order.js).
     var rows = FeedOrder.sortRows(allEntries().filter(matchesTab));
+    // The signature is scoped to the tab: an empty tab renders its own state and
+    // must still update the guard, otherwise switching back to a populated tab
+    // would be skipped and the empty state would stay on screen.
     if (!rows.length) {
+      if (lastFeedSignature === currentTab + '::') return;
+      lastFeedSignature = currentTab + '::';
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;
     }
-    var signature = rows.map(function (r) {
+    var signature = currentTab + '::' + rows.map(function (r) {
       return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' + (r.runsAtRisk || 0);
     }).join(';');
     if (signature === lastFeedSignature) return; // nothing moved: leave the DOM (and the scroll) alone
