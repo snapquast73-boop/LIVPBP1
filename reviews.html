@@ -28,8 +28,8 @@
       <span class="brand-sub">replay feed · all games</span>
     </div>
     <a class="btn btn-ghost" href="index.html">← Scoreboard</a>
-    <a class="btn btn-ghost" href="scoring.html" title="Separate persistent log for official scoring pending & scoring changes (decoupled from alerts)">✏️ Scoring Log</a>
-    <a class="btn btn-ghost" href="flagged.html" title="Verified audit & flagged irregularities">Flagged</a>
+    <a class="btn btn-ghost" href="scoring.html" title="Dedicated persistent Official Scoring Pending &amp; Scoring Changes log">📝 Scoring Log</a>
+    <a class="btn btn-ghost" href="flagged.html" title="Unverified items and data irregularities">Flagged</a>
     <div class="date-nav">
       <button class="btn btn-ghost" onclick="ReplayFeed.prevDay()" title="Previous day">←</button>
       <input type="date" id="date-picker" onchange="ReplayFeed.pickDate()" aria-label="Game date">
@@ -38,36 +38,44 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle pleasant 3-second raindrop alert sound for all alert-feed events (challenges, reviews, boundary calls, official-scorer pending rulings, scoring changes, runs at risk, and live ruling transitions)">🔇 Sound Off</button>
-      <button id="sound-test-btn" class="btn btn-ghost" title="Play a 3-second raindrop chime now to test that alert audio works">💧 Test Sound</button>
-      <label class="abs-sound-opt" title="Also play the raindrop chime for ABS pitch challenges">
-        <input type="checkbox" id="abs-sound-toggle"> +ABS
-      </label>
-      <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for active reviews and run-at-risk alerts">⚪ Run Alerts Off</button>
-      <select id="poll-rate-select" class="btn btn-ghost poll-select" aria-label="Live poll interval" title="Live polling speed while MLB games are in progress (1.5s status sweep runs in parallel)">
-        <option value="2000">Poll: 2s</option>
-        <option value="5000">Poll: 5s</option>
-        <option value="10000">Poll: 10s</option>
+      <button id="sound-toggle-btn" class="btn btn-ghost" aria-pressed="false" title="Toggle a gentle ~3-second raindrop chime for replay, challenge, boundary and ABS alert events">🔇 Sound Off</button>
+      <button id="sound-test-btn" class="btn btn-ghost" title="Play a ~3-second preview of the raindrop alert chime">🔔 Test</button>
+      <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
+      <select id="poll-rate-select" class="poll-select" aria-label="Live poll interval" title="Live polling cadence (paused when tab is hidden; HTTP 429 backoff takes precedence)">
+        <option value="2000" selected>2s live</option>
+        <option value="5000">5s live</option>
+        <option value="10000">10s (wait)</option>
       </select>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
+      <span id="sound-feedback" class="sound-feedback" aria-live="polite"></span>
       <div class="live-pill" title="Polling the MLB StatsAPI">
         <span id="live-dot" class="live-dot"></span><span>LIVE</span>
       </div>
     </div>
   </header>
 
-  <div id="sound-feedback" class="sound-feedback" role="status" aria-live="polite"></div>
   <div id="banner" class="banner"></div>
 
   <main class="reviews-main">
     <section id="active-strip" class="active-strip-wrap"></section>
 
-    <section id="live-states-wrap" class="live-states-wrap"></section>
-
     <section id="feed-stats" class="reviews-summary-bar"></section>
 
-    <nav id="feed-tabs" class="tabs" aria-label="Filter feed"></nav>
+    <section id="live-states-wrap" class="live-states-wrap" aria-label="Live game states"></section>
+
+    <section class="scoring-log-panel" aria-labelledby="scoring-log-heading">
+      <div class="scoring-log-head">
+        <div>
+          <h2 id="scoring-log-heading">Official Scoring Log</h2>
+          <p>Observed pending rulings and scoring changes are saved in this browser and kept separate from replay alerts. <a href="scoring.html">Open full 30-day decoupled log &amp; CSV/JSON export →</a></p>
+        </div>
+        <nav id="scoring-log-tabs" class="tabs" aria-label="Filter official scoring log"></nav>
+      </div>
+      <div id="scoring-log-list" aria-live="polite"></div>
+    </section>
+
+    <nav id="feed-tabs" class="tabs" aria-label="Filter replay alerts"></nav>
 
     <section id="feed-list" class="feed-list" aria-live="polite"></section>
 
@@ -90,8 +98,9 @@
       manager challenges; <code>gameData.absChallenges.away/home.usedSuccessful/usedFailed/remaining</code>
       for ABS) — never derived by counting feed events, and never zero-filled when a counter is
       absent (e.g. pre-ABS seasons). A used-counter that moves backwards between polls is flagged
-      as an irregularity on the affected rows instead of being corrected or hidden. The score tracker separates the observed call-on-field score,
-      conditional possibilities, and an attributable official score after resolution when exposed.
+      as an irregularity on the affected rows instead of being corrected or hidden. The score tracker
+      shows conditional possibilities and an attributable official score after resolution when exposed;
+      it does not claim a pre-review score was observed.
       Possibilities use only runs tied to the reviewed event and are not predictions of the ruling
       or runner placement.
       A review is flagged <strong>Runs at Risk</strong> only when the official payload credits one or
@@ -100,8 +109,9 @@
       home, a wild pitch) are excluded, and whether replay actually removes a run is never predicted.
       <strong>Official scoring changes</strong> (a hit reclassified as an error or vice versa, a
       single changed to a double or back, a base hit changed to a fielder's choice + error, an out
-      changed to a hit, and so on) are tracked in the ✏️ Scoring Changes tab and in the All feed by
-      snapshotting every completed play's official classification (<code>result.eventType</code> /
+      changed to a hit, and so on) are tracked in the separate Official Scoring Log above the replay
+      feed, not played as alerts. The log also holds official-scorer pending rulings. Changes are
+      detected by snapshotting every completed play's official classification (<code>result.eventType</code> /
       <code>result.isOut</code> / <code>count.outs</code> / error movements in <code>runners[]</code>)
       on every poll and diffing it against the previous polls — the StatsAPI payload carries no
       scoring-change marker, so the initial call and the final ruling are known only from
@@ -112,8 +122,7 @@
       a player/club review —
       <a href="https://www.mlb.com/official-information/scoring-changes" target="_blank" rel="noopener">mlb.com/official-information/scoring-changes</a>).
       A change can only be tracked when its initial call was observed before the change landed;
-      finals are re-scanned for 30 minutes after they end (at most every 30 seconds) to catch
-      rulings published after the game. Payload edits without a reclassification (description /
+      the page cannot reconstruct a baseline from a game opened after that change. Payload edits without a reclassification (description /
       RBI / score only) and plays that vanish from the payload are flagged as irregularities for
       review, never corrected or hidden.
       Every tracked entry is also logged to this browser (one log per date, newest seven dates
@@ -121,6 +130,7 @@
       scoring baselines and the flagged irregularities before the first scan runs; the log holds
       only observed payload data, and anything malformed in it is dropped with a console warning
       rather than guessed.
+      The Replay Feed defaults to a 2-second scan while games are Live (selectable 2s / 5s / 10s, with a 1.5s lean status-code sweep and 1.5s active-review cadence; already-settled Final games are skipped after a 30-minute grace window). This is client polling, not an MLB delivery-time guarantee, and HTTP 429 backoff takes precedence. Events are ordered by the official play timestamp when the feed provides one; otherwise time is left blank. Use the Sound toggle and Test button to preview the gentle ~3-second raindrop chime; replay, challenge, boundary and ABS feed alerts chime, while the separate Official Scoring Log remains quiet so it cannot disrupt alerts.
       <a href="flagged.html">Flagged for Review</a> — indicators, counters and
       reconstruction notes that need a human check.
       Not affiliated with MLB or MLB Advanced Media.

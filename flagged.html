@@ -124,6 +124,12 @@
             <td><a href="https://api.github.com/repos/snapquast73-boop/LIVPBP1/pages" target="_blank" rel="noopener">GitHub Pages API</a> · <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site" target="_blank" rel="noopener">GitHub Pages Docs</a></td>
           </tr>
           <tr>
+            <td>Second-by-second full-game state capture and independent central archival</td>
+            <td></td>
+            <td><strong>NOT IMPLEMENTED / UNVERIFIED</strong> — Static GitHub Pages has no always-on server process; client polling pauses when the browser tab is hidden and honours HTTP <code>429</code> backoff (<code>FeedLog</code> keeps 7 dates / 500 rows; decoupled <code>ScoringLog</code> keeps 30 dates / 1,000 rows per date + CSV/JSON export; optional local <code>server.mjs</code> persists on <code>localhost</code> only). Client polling intervals are not an upstream MLB publication latency SLA or an exhaustive server-side archive.</td>
+            <td><a href="https://statsapi.mlb.com/api/v1.1/game/822974/feed/live" target="_blank" rel="noopener">MLB live game feed (822974)</a> · <a href="https://statsapi.mlb.com/api/v1/eventTypes" target="_blank" rel="noopener">MLB eventTypes</a> · <a href="docs/api-compliance.md">Implemented polling limits</a></td>
+          </tr>
+          <tr>
             <td>Archived timecode consolidation for <code>gamePk: 823088</code> (<code>2026-09-10</code>, <code>TEX @ SEA</code>, <code>atBatIndex: 66</code>, <code>MC</code>)</td>
             <td></td>
             <td><strong>FLAGGED IRREGULARITY (verified 2026-12-07)</strong> — At timecode <code>20260910_224025</code>, status is <code>"I"</code>, score <code>3–4</code>, count <code>2-2</code>, <code>2 outs</code>, no <code>reviewDetails</code>. At the very next archived timecode <code>20260910_224035</code>, MLB already consolidated the finalized ruling (<code>reviewType: "MC"</code>, <code>challengeTeamId: 140</code>, <code>isOverturned: false</code>, <code>inProgress: false</code>). Intermediate <code>inProgress: true</code> / <code>statusCode: "MC"</code> frames are not retained in archived snapshots; real-time polling is required to preserve mid-review state verbatim. Raw debug lines (<code>Official payload: reviewType …</code> and <code>Before-review score was not observed for …</code>) are stripped from all trackers.</td>

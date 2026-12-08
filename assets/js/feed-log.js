@@ -8,13 +8,9 @@
  *      (POST/GET /api/feed-log + GET /api/feed-log/stream). On static hosting
  *      these requests simply fail and are ignored.
  *
- * Note: Official Scoring Pending / Official Scoring Changes also have their own
- * independent, decoupled persistent store in `assets/js/scoring-log.js`
- * (`livpbp_scoring_log_<date>`) so scoring-log edits never disrupt alerts.
- *
  * The stored envelope matches the server's contract:
- *   { v: 1, date, savedAt, entries, order, snapshots, gameStates,
- *     irregularities, grace, settled }
+ *   { v: 1, date, savedAt, entries, order, snapshots, irregularities,
+ *     grace, settled }
  * Anything malformed is dropped with a console warning rather than guessed.
  * ==========================================================================*/
 (function (global) {
@@ -24,117 +20,6 @@
   var MAX_DATES = 7;
   var MAX_ROWS = 500;
   var SAVE_COALESCE_MS = 1000;
-
-  function parseIsoMs(iso) {
-    if (!iso) return -Infinity;
-    var ms = Date.parse(String(iso));
-    return Number.isFinite(ms) ? ms : -Infinity;
-  }
-
-  function compareRows(a, b) {
-    if (global.Reviews && typeof global.Reviews.compareEntries === 'function') {
-      return global.Reviews.compareEntries(a, b);
-    }
-    var ta = parseIsoMs((a && (a.anchorTimestamp || a.eventTimestamp || a.timestamp)) || '');
-    var tb = parseIsoMs((b && (b.anchorTimestamp || b.eventTimestamp || b.timestamp)) || '');
-    if (tb !== ta) return tb > ta ? 1 : -1;
-    var ida = String((a && a.id) || '');
-    var idb = String((b && b.id) || '');
-    return ida < idb ? -1 : (ida > idb ? 1 : 0);
-  }
-
-  function stripBloat(text) {
-    if (global.UI && typeof global.UI.sanitizeBloat === 'function') {
-      return global.UI.sanitizeBloat(text);
-    }
-    return String(text || '')
-      .replace(/Official payload:\s*reviewType[^.\n]*\.?/gi, '')
-      .replace(/Before-review score was not observed for\s+[^\n.]*(?:\([^)]*\))?\.?/gi, '')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
-  }
-
-  function cleanEntry(row) {
-    if (!row || typeof row !== 'object') return row;
-    var copy = Object.assign({}, row);
-    if (typeof copy.note === 'string') copy.note = stripBloat(copy.note);
-    if (typeof copy.detail === 'string') copy.detail = stripBloat(copy.detail);
-    return copy;
-  }
-
-  function mergeEntry(prev, incoming) {
-    var a = cleanEntry(prev);
-    var b = cleanEntry(incoming);
-    if (!a) return b;
-    if (!b) return a;
-
-    var aMs = parseIsoMs(a.resolvedTimestamp || a.timestamp || a.eventTimestamp || '');
-    var bMs = parseIsoMs(b.resolvedTimestamp || b.timestamp || b.eventTimestamp || '');
-
-    // Pick fresher state: resolved beats in-progress; otherwise incoming >= prev.
-    var bWins;
-    if (a.inProgress === true && b.inProgress === false) bWins = true;
-    else if (a.inProgress === false && b.inProgress === true) bWins = false;
-    else bWins = bMs >= aMs;
-
-    var winner = bWins ? Object.assign({}, a, b) : Object.assign({}, b, a);
-    var earlier = bWins ? a : b;
-    var later = bWins ? b : a;
-
-    // Keep immutable official event anchor so live updates never jump in order.
-    if (a.anchorTimestamp && a.timestampSource !== 'game') {
-      winner.anchorTimestamp = a.anchorTimestamp;
-      if (a.eventTimestamp && a.timestampSource === 'playEvent') {
-        winner.eventTimestamp = a.eventTimestamp;
-      }
-    } else if (b.anchorTimestamp) {
-      winner.anchorTimestamp = b.anchorTimestamp;
-    }
-
-    // Preserve verbatim live-captured beforeState across review resolutions.
-    if (a.beforeState && a.beforeState.observedLive) {
-      winner.beforeState = a.beforeState;
-    } else if (a.beforeState && !winner.beforeState) {
-      winner.beforeState = a.beforeState;
-    }
-
-    // Preserve earliest observation time for auditability.
-    winner.firstObservedAt = a.firstObservedAt || b.firstObservedAt || '';
-
-    // Track multi-step official scoring changes (e.g. Pending -> Single -> Error).
-    if (winner.category === 'scoring_change' && earlier.to && later.to &&
-      earlier.to.eventType !== later.to.eventType) {
-      var hist = Array.isArray(earlier.history) ? earlier.history.slice() : [];
-      if (!hist.length && earlier.from) {
-        hist.push({
-          event: earlier.from.event || '',
-          eventType: earlier.from.eventType || '',
-          description: earlier.from.description || '',
-          at: earlier.feedTimeStamp || earlier.detectedAt || earlier.timestamp || '',
-        });
-      }
-      var lastHist = hist[hist.length - 1];
-      if (!lastHist || lastHist.eventType !== earlier.to.eventType) {
-        hist.push({
-          event: earlier.to.event || '',
-          eventType: earlier.to.eventType || '',
-          description: earlier.to.description || '',
-          at: earlier.feedTimeStamp || earlier.detectedAt || earlier.timestamp || '',
-        });
-      }
-      hist.push({
-        event: later.to.event || '',
-        eventType: later.to.eventType || '',
-        description: later.to.description || '',
-        at: later.feedTimeStamp || later.detectedAt || later.timestamp || '',
-      });
-      winner.history = hist;
-      if (earlier.beforeState) winner.beforeState = earlier.beforeState;
-      if (earlier.from) winner.from = earlier.from;
-    }
-
-    return winner;
-  }
 
   function emptyLog(dateStr) {
     return {
@@ -151,6 +36,76 @@
     };
   }
 
+  function cleanText(val) {
+    if (typeof val !== 'string') return val;
+    return (global.UI && typeof global.UI.sanitizeBloat === 'function')
+      ? global.UI.sanitizeBloat(val)
+      : val;
+  }
+
+  function sanitizeRow(row) {
+    if (!row || typeof row !== 'object') return row;
+    var copy = Object.assign({}, row);
+    if (typeof copy.note === 'string') copy.note = cleanText(copy.note);
+    if (typeof copy.detail === 'string') copy.detail = cleanText(copy.detail);
+    return copy;
+  }
+
+  function parsedTime(value) {
+    if (typeof value !== 'string' || !value) return null;
+    var parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  // Only source-provided event time controls row position. Unknown event times
+  // sort last; observedAt is never substituted into the feed chronology.
+  function eventSortTime(row) {
+    if (!row || (row.timestampSource !== 'about.endTime' &&
+      row.timestampSource !== 'about.startTime' &&
+      row.timestampSource !== 'playEvent')) return null;
+    return parsedTime(row.anchorTimestamp || row.timestamp);
+  }
+
+  function observationTime(row) {
+    var observedAt = parsedTime(row && row.observedAt);
+    return observedAt === null ? parsedTime(row && row.timestamp) : observedAt;
+  }
+
+  function newestFirst(a, b) {
+    var timeA = eventSortTime(a);
+    var timeB = eventSortTime(b);
+    if (timeA !== timeB) return (timeB === null ? -Infinity : timeB) -
+      (timeA === null ? -Infinity : timeA);
+    if (global.Reviews && typeof global.Reviews.compareEntries === 'function') {
+      return global.Reviews.compareEntries(a, b);
+    }
+    // Deterministic ties prevent repaint order from depending on object-key order.
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
+  function mergeRowPair(prev, row) {
+    var incomingNewer = !prev || (observationTime(row) || 0) >= (observationTime(prev) || 0) ||
+      (prev.inProgress === true && row.inProgress === false);
+    if (!prev) return sanitizeRow(row);
+    var older = incomingNewer ? prev : row;
+    var newer = incomingNewer ? row : prev;
+    var out = Object.assign({}, older, newer);
+    // Keep immutable official anchorTimestamp so an entry never jumps when resolved.
+    if (older.anchorTimestamp && parsedTime(older.anchorTimestamp) !== null) {
+      out.anchorTimestamp = older.anchorTimestamp;
+    }
+    // Preserve live-observed pre-review state once captured.
+    if (older.beforeState && older.beforeState.observedLive &&
+        !(newer.beforeState && newer.beforeState.observedLive)) {
+      out.beforeState = older.beforeState;
+    }
+    // Preserve multi-step history when present.
+    if (Array.isArray(older.history) && (!Array.isArray(newer.history) || older.history.length > newer.history.length)) {
+      out.history = older.history;
+    }
+    return sanitizeRow(out);
+  }
+
   function normalize(payload, dateStr) {
     if (!payload || typeof payload !== 'object') return emptyLog(dateStr);
     var entries = Array.isArray(payload.entries) ? payload.entries.filter(function (row) {
@@ -158,10 +113,10 @@
     }) : [];
     var byId = {};
     entries.forEach(function (row) {
-      byId[row.id] = byId[row.id] ? mergeEntry(byId[row.id], row) : cleanEntry(row);
+      byId[row.id] = mergeRowPair(byId[row.id], row);
     });
-    var deduped = Object.keys(byId).map(function (k) { return byId[k]; });
-    deduped.sort(compareRows);
+    var deduped = Object.keys(byId).map(function (id) { return byId[id]; });
+    deduped.sort(newestFirst);
     return {
       v: 1,
       date: dateStr,
@@ -175,31 +130,6 @@
       grace: (payload.grace && typeof payload.grace === 'object') ? payload.grace : {},
       settled: Array.isArray(payload.settled) ? payload.settled : [],
     };
-  }
-
-  function compactSnapshots(log) {
-    var settledSet = {};
-    (log.settled || []).forEach(function (pk) { settledSet[String(pk)] = true; });
-    var slim = Object.assign({}, log, { snapshots: {} });
-    Object.keys(log.snapshots || {}).forEach(function (pk) {
-      var snap = log.snapshots[pk];
-      if (!snap || !snap.plays) return;
-      var plays = {};
-      Object.keys(snap.plays).forEach(function (k) {
-        var p = snap.plays[k];
-        if (!p) return;
-        if (settledSet[pk]) {
-          // Drop per-pitch map on settled games when trimming for quota.
-          var copy = Object.assign({}, p);
-          delete copy.pitchEvents;
-          plays[k] = copy;
-        } else {
-          plays[k] = p;
-        }
-      });
-      slim.snapshots[pk] = Object.assign({}, snap, { plays: plays });
-    });
-    return slim;
   }
 
   function readLocal(dateStr) {
@@ -218,17 +148,33 @@
     }
   }
 
+  function compactSnapshots(snaps) {
+    var out = {};
+    Object.keys(snaps || {}).forEach(function (pk) {
+      var s = snaps[pk];
+      if (!s || !s.plays) return;
+      var plays = {};
+      Object.keys(s.plays).forEach(function (ab) {
+        var p = Object.assign({}, s.plays[ab]);
+        delete p.pitchEvents;
+        plays[ab] = p;
+      });
+      out[pk] = Object.assign({}, s, { plays: plays });
+    });
+    return out;
+  }
+
   function writeLocal(log) {
-    var normalized = normalize(log, log.date);
+    var norm = normalize(log, log.date);
     try {
-      localStorage.setItem(PREFIX + log.date, JSON.stringify(normalized));
+      localStorage.setItem(PREFIX + log.date, JSON.stringify(norm));
       pruneOldDates();
       return true;
     } catch (err) {
-      // Retry once after pruning older dates and compacting settled pitch maps.
       try {
-        pruneOldDates(Math.max(1, MAX_DATES - 3));
-        localStorage.setItem(PREFIX + log.date, JSON.stringify(compactSnapshots(normalized)));
+        pruneOldDates();
+        norm.snapshots = compactSnapshots(norm.snapshots);
+        localStorage.setItem(PREFIX + log.date, JSON.stringify(norm));
         return true;
       } catch (err2) {
         console.warn('FeedLog: failed to save log for', log.date, err2);
@@ -237,8 +183,7 @@
     }
   }
 
-  function pruneOldDates(keepCount) {
-    var keep = typeof keepCount === 'number' ? keepCount : MAX_DATES;
+  function pruneOldDates() {
     try {
       var keys = [];
       for (var i = 0; i < localStorage.length; i += 1) {
@@ -246,34 +191,29 @@
         if (k && k.indexOf(PREFIX) === 0) keys.push(k);
       }
       keys.sort().reverse();
-      keys.slice(keep).forEach(function (k) { localStorage.removeItem(k); });
+      keys.slice(MAX_DATES).forEach(function (k) { localStorage.removeItem(k); });
     } catch (err) {
       console.warn('FeedLog: prune failed', err);
     }
   }
 
-  /**
-   * Merge two envelopes idempotently (by entry id), preserving immutable event
-   * anchor timestamps, verbatim live-captured `beforeState`, and scoring-change
-   * history chains.
-   */
+  /** Merge by entry id; source event-time orders rows, observation-time picks updates. */
   function mergeLogs(a, b) {
     var base = normalize(a || {}, (a && a.date) || (b && b.date) || '');
     var incoming = normalize(b || {}, base.date);
     var byId = {};
-    base.entries.forEach(function (row) { byId[row.id] = row; });
-    incoming.entries.forEach(function (row) {
-      byId[row.id] = byId[row.id] ? mergeEntry(byId[row.id], row) : row;
+    base.entries.concat(incoming.entries).forEach(function (row) {
+      byId[row.id] = mergeRowPair(byId[row.id], row);
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
-    merged.entries.sort(compareRows);
+    merged.entries.sort(newestFirst);
     merged.entries = merged.entries.slice(0, MAX_ROWS);
     merged.order = base.order.concat(incoming.order.filter(function (k) {
       return base.order.indexOf(k) === -1;
     }));
     merged.snapshots = Object.assign({}, incoming.snapshots, base.snapshots);
-    merged.gameStates = Object.assign({}, incoming.gameStates, base.gameStates);
+    merged.gameStates = Object.assign({}, base.gameStates, incoming.gameStates);
     merged.irregularities = Object.assign({}, incoming.irregularities, base.irregularities);
     merged.grace = Object.assign({}, incoming.grace, base.grace);
     merged.settled = base.settled.concat(incoming.settled.filter(function (k) {
@@ -396,9 +336,7 @@
     loadDate: loadDate,
     saveDate: saveDate,
     mergeLogs: mergeLogs,
-    mergeEntry: mergeEntry,
     normalize: normalize,
-    compareRows: compareRows,
     subscribe: subscribe,
     probeServer: probeServer,
     isServerAvailable: function () { return serverAvailable === true; },

@@ -24,9 +24,9 @@
   var countdown = 0;
   var lastSignature = '';
   var lastFeed = null;
+  var lastReviews = [];
   var prevSnapshot = null;
   var capturedBeforeById = {};
-  var lastReviews = [];
   var started = false;
   var latestRequest = 0;
   var registryReady = Promise.resolve();
@@ -95,7 +95,6 @@
       paintCountdown();
     }, 1000);
     pollTimer = setTimeout(function () {
-      pollTimer = null;
       if (!document.hidden) loadGame();
     }, delayMs);
   }
@@ -126,11 +125,9 @@
   function pollDelay(feed) {
     var status = (feed && feed.gameData && feed.gameData.status) || {};
     var state = status.abstractGameState || 'Preview';
-    if (state === 'Live') {
-      var inReview = Reviews.isReviewStatus(status.statusCode) ||
-        lastReviews.some(function (r) { return r.inProgress === true; });
-      return inReview ? REVIEW_POLL_MS : LIVE_POLL_MS;
-    }
+    var hasActive = lastReviews.some(function (r) { return r.inProgress; }) ||
+      Reviews.isReviewStatus(status);
+    if (state === 'Live') return hasActive ? REVIEW_POLL_MS : LIVE_POLL_MS;
     if (state === 'Final') return FINAL_POLL_MS;
     return IDLE_POLL_MS;
   }
@@ -143,8 +140,8 @@
       .then(function (feed) {
         if (request !== latestRequest) return null; // a newer poll already won
         lastFeed = feed;
-        updateReviewState(feed);
         var sig = stateSignature(feed);
+        updateReviewState(feed);
         if (sig !== lastSignature || !started) {
           lastSignature = sig;
           started = true;
@@ -152,9 +149,12 @@
         }
         var status = document.getElementById('status-line');
         if (status) {
-          var rtt = MLBAPI.lastLatencyMs();
-          status.textContent = 'Updated ' + UI.formatTimeSeconds(new Date().toISOString()) +
-            (typeof rtt === 'number' ? ' · ' + rtt + ' ms' : '') +
+          var rtt = (typeof MLBAPI.lastLatencyMs === 'function' && MLBAPI.lastLatencyMs()) || null;
+          var stamp = (typeof UI.formatTimeSeconds === 'function')
+            ? UI.formatTimeSeconds(new Date().toISOString())
+            : new Date().toLocaleTimeString();
+          status.textContent = 'Updated ' + stamp +
+            (rtt !== null ? ' (' + rtt + ' ms)' : '') +
             (MLBAPI.quietRemainingMs() > 0 ? ' · API asked us to slow down' : '');
         }
         startTimer(pollDelay(feed));
@@ -444,13 +444,15 @@
           UI.esc(r.outcome) + '</span>';
       }).join(' ');
       var pitches = (play.playEvents || []).filter(function (e) { return e.isPitch; }).length;
-      var timing = Reviews.resolvePlayTimestamp(play, feed.gameData);
-      var timeTag = timing.eventTime ? UI.formatTimeTag(timing.eventTime) : '';
+      var playTime = about.endTime || about.startTime || '';
+      var timeTag = (playTime && typeof UI.formatTimeTag === 'function')
+        ? ' ' + UI.formatTimeTag(playTime, 'event-time muted small', 'Official MLB play time')
+        : '';
       return '<div class="play-item">' +
         '<div class="play-head">' +
           '<span>' + UI.esc(UI.inningLabel(about.inning, about.halfInning)) + ' · ' +
             UI.esc(res.event || '') + (pitches ? ' · ' + pitches + ' pitch' + (pitches === 1 ? '' : 'es') : '') +
-            (timeTag ? ' · ' + timeTag : '') +
+            timeTag +
           '</span>' +
           '<span>' + UI.esc(val(res.awayScore) + '–' + val(res.homeScore)) + '</span>' +
         '</div>' +
@@ -536,16 +538,15 @@
   /* ---------------------------------------------------------------- reviews */
 
   function updateReviewState(feed) {
-    var extracted = Reviews.extractGameReviews(feed, prevSnapshot);
-    extracted.forEach(function (r) {
-      if (capturedBeforeById[r.id]) {
-        r.beforeState = capturedBeforeById[r.id];
-      } else if (r.beforeState && r.beforeState.observedLive) {
+    lastReviews = Reviews.extractGameReviews(feed, prevSnapshot);
+    lastReviews.forEach(function (r) {
+      if (r.beforeState && r.beforeState.observedLive && !capturedBeforeById[r.id]) {
         capturedBeforeById[r.id] = r.beforeState;
+      } else if (capturedBeforeById[r.id] && !(r.beforeState && r.beforeState.observedLive)) {
+        r.beforeState = capturedBeforeById[r.id];
       }
     });
     prevSnapshot = Reviews.snapshotPlays(feed);
-    lastReviews = extracted;
     var badge = document.getElementById('reviews-tab-count');
     if (badge) {
       badge.textContent = String(lastReviews.length);
@@ -566,14 +567,25 @@
   }
 
   function scoreTracker(entry) {
-    var before = entry.scoreBefore || {};
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    var rows = [
-      '<div class="tracker-row"><span class="stat-lbl">Before review</span><span>' +
-        UI.esc((before.away === null ? '—' : before.away) + '–' +
-          (before.home === null ? '—' : before.home)) + '</span></div>',
-    ];
+    // Only show prior state when actually captured live on an earlier poll;
+    // never fabricate a pre-review baseline from a single historical snapshot.
+    var rows = [];
+    if (entry.beforeState && entry.beforeState.observedLive) {
+      var bs = entry.beforeState;
+      var parts = [];
+      if (bs.score && typeof bs.score.away === 'number' && typeof bs.score.home === 'number') {
+        parts.push(bs.score.away + '–' + bs.score.home);
+      }
+      if (bs.count) parts.push('count ' + Reviews.formatCountShort(bs.count));
+      if (typeof bs.outs === 'number') parts.push(bs.outs + ' out' + (bs.outs === 1 ? '' : 's'));
+      if (bs.description) parts.push('“' + bs.description + '”');
+      if (parts.length) {
+        rows.push('<div class="tracker-row tracker-wording"><span class="stat-lbl">Prior call (live)</span><span>' +
+          UI.esc(parts.join(' · ')) + '</span></div>');
+      }
+    }
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -581,32 +593,25 @@
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span class="muted">' +
         'score impact pending</span></div>');
     }
-    if (actual && (actual.away !== null || actual.home !== null)) {
+    if (typeof actual.away === 'number' || typeof actual.home === 'number') {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Actual after</span><span>' +
-        UI.esc((actual.away === null ? '—' : actual.away) + '–' +
-          (actual.home === null ? '—' : actual.home)) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
+        UI.esc((typeof actual.away === 'number' ? actual.away : '—') + '–' +
+          (typeof actual.home === 'number' ? actual.home : '—')) + ' <span class="muted">(official score after the reviewed play)</span></span></div>');
     }
-    if (entry.beforeState && entry.beforeState.observedLive && entry.beforeState.description) {
-      rows.push('<div class="tracker-row tracker-wording"><span class="stat-lbl">Live before</span><span>' +
-        UI.esc(entry.beforeState.description) + '</span></div>');
-    }
-    if (entry.afterState && !entry.inProgress && entry.beforeState && entry.beforeState.observedLive &&
-      entry.afterState.description) {
-      rows.push('<div class="tracker-row tracker-wording"><span class="stat-lbl">Live after</span><span>' +
-        UI.esc(entry.afterState.description) + '</span></div>');
-    }
-    var sit = [];
-    if (typeof entry.outsAfter === 'number') sit.push(entry.outsAfter + ' out' + (entry.outsAfter === 1 ? '' : 's'));
-    if (entry.countAfter && typeof entry.countAfter.balls === 'number') {
-      sit.push('Count ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
-    }
-    if (entry.pitchCount) sit.push('Pitch ' + entry.pitchCount);
-    if (entry.runnersAfter) sit.push(Reviews.formatRunnersShort(entry.runnersAfter));
-    if (sit.length) {
-      rows.push('<div class="tracker-row"><span class="stat-lbl">Game state</span><span class="muted">' +
-        UI.esc(sit.join(' · ')) + '</span></div>');
-    }
-    return '<div class="tracker">' + rows.join('') + '</div>';
+    return rows.length ? '<div class="tracker">' + rows.join('') + '</div>' : '';
+  }
+
+  function reviewTimeHtml(entry) {
+    if (!entry.timestamp || (entry.timestampSource !== 'about.endTime' &&
+      entry.timestampSource !== 'about.startTime')) return '';
+    var date = new Date(entry.timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return '<div class="muted small event-time">Event time · <time datetime="' +
+      UI.esc(date.toISOString()) + '" title="Official event time from MLB feed">' +
+      UI.esc(date.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+      })) + '</time></div>';
   }
 
   function reviewCard(entry) {
@@ -615,37 +620,26 @@
       challengeBits.push(UI.esc(entry.challengerAbbr) + ' ' +
         (entry.category === 'abs' ? 'ABS challenge' : 'challenge'));
     }
-    if (entry.reason && entry.reason !== entry.description && entry.reason.length <= 40) {
-      challengeBits.push(UI.esc(entry.reason));
-    }
     if (entry.pitchCountBefore !== undefined) {
-      challengeBits.push('Pitch ' + (entry.pitchNumber || '') + ' (' +
-        entry.pitchCountBefore + ' before)');
+      challengeBits.push('pitch ' + (entry.pitchNumber || '') + ' (after ' +
+        entry.pitchCountBefore + ')');
     }
-    if (entry.batter && entry.batter.name) {
-      challengeBits.push(UI.esc(entry.batter.name) +
-        (entry.pitcher && entry.pitcher.name ? ' vs ' + UI.esc(entry.pitcher.name) : ''));
+    if (entry.countAfter) {
+      challengeBits.push('count after: ' + entry.countAfter.balls + '-' + entry.countAfter.strikes);
     }
-    var eventIso = entry.eventTimestamp || entry.timestamp || '';
-    var timeHtml = UI.formatTimeTag(eventIso);
-    var resolvedHtml = (entry.resolvedTimestamp && entry.resolvedTimestamp !== eventIso)
-      ? UI.formatTimeTag(entry.resolvedTimestamp, 'Resolved') : '';
+    if (typeof entry.outsAfter === 'number') challengeBits.push(entry.outsAfter + ' out(s) after event');
     return '<div class="feed-card' + (entry.runsAtRisk ? ' risk' : '') + '">' +
       '<div class="feed-card-head">' +
         '<div><strong>' + UI.esc(entry.label) + '</strong> ' +
           '<span class="muted">· ' + UI.esc(UI.inningLabel(entry.inning, entry.halfInning)) + '</span></div>' +
-        '<div class="feed-card-badges">' +
-          (timeHtml ? timeHtml + ' ' : '') +
-          (entry.runsAtRisk
-            ? '<span class="pill pill-risk">⚠️ ' + entry.runsAtRisk + ' run(s) at risk</span> ' : '') +
+        '<div>' + (entry.runsAtRisk
+          ? '<span class="pill pill-risk">⚠️ ' + entry.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (entry.inProgress ? 'pill-review' : 'pill-final') + '">' +
           UI.esc(entry.outcome) + '</span></div>' +
       '</div>' +
       '<div>' + UI.esc(entry.description || entry.reason) + '</div>' +
-      (challengeBits.length || resolvedHtml
-        ? '<div class="muted small">' + challengeBits.join(' · ') +
-          (challengeBits.length && resolvedHtml ? ' · ' : '') + resolvedHtml + '</div>'
-        : '') +
+      reviewTimeHtml(entry) +
+      (challengeBits.length ? '<div class="muted small">' + challengeBits.join(' · ') + '</div>' : '') +
       scoreTracker(entry) +
       (entry.counterLine ? '<div class="muted small">' + UI.esc(entry.counterLine) + '</div>' : '') +
       '<div class="muted small"><a href="' + UI.esc(feedUrl()) +
@@ -656,7 +650,17 @@
   function renderReviews(feed) {
     var el = document.getElementById('reviews-wrap');
     if (!el) return;
-    var items = lastReviews.slice().sort(Reviews.compareEntries);
+    var items = lastReviews.slice().sort(function (a, b) {
+      var aHasEventTime = a.timestampSource === 'about.endTime' || a.timestampSource === 'about.startTime';
+      var bHasEventTime = b.timestampSource === 'about.endTime' || b.timestampSource === 'about.startTime';
+      var at = aHasEventTime ? Date.parse(a.timestamp || '') : NaN;
+      var bt = bHasEventTime ? Date.parse(b.timestamp || '') : NaN;
+      var aValid = Number.isFinite(at);
+      var bValid = Number.isFinite(bt);
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      if (aValid && at !== bt) return bt - at;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
     if (!items.length) {
       el.innerHTML = '<div class="muted">No challenges or reviews in this game.</div>';
       return;

@@ -832,6 +832,24 @@ input[type="date"] {
   border: 1px solid rgba(210, 153, 34, 0.5);
 }
 
+.scoring-log-panel {
+  margin-top: 18px;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.scoring-log-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+.scoring-log-head h2 { margin: 0; font-size: 18px; }
+.scoring-log-head p { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
+.scoring-log-panel .tabs { margin: 0; }
+
 @media (max-width: 640px) {
   .atbat { grid-template-columns: 1fr; }
   .forecast-head { grid-template-columns: 1fr; }

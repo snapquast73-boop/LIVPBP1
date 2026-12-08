@@ -147,12 +147,13 @@ await check('reviews-feed.js no longer prints raw "code <reviewType>" bloat', ()
 
 /* ------------------------------------------- 2. Official event timestamps */
 
-await check('extractGameReviews uses official pitch/play timestamps, never retrieval time', () => {
+await check('extractGameReviews uses official play & pitch timestamps, never retrieval time', () => {
   const rows = Reviews.extractGameReviews(feed823088);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].eventTimestamp, '2026-09-10T22:40:25.502Z');
-  assert.equal(rows[0].timestamp, '2026-09-10T22:40:25.502Z');
-  assert.equal(rows[0].anchorTimestamp, '2026-09-10T22:40:25.502Z');
+  assert.equal(rows[0].timestamp, '2026-09-10T22:40:35.578Z');
+  assert.equal(rows[0].timestampSource, 'about.endTime');
+  assert.equal(rows[0].anchorTimestamp, '2026-09-10T22:38:53.691Z');
+  assert.equal(rows[0].pitchStartTime, '2026-09-10T22:40:25.502Z');
   assert.equal(rows[0].resolvedTimestamp, '2026-09-10T22:40:35.578Z');
   assert.equal(rows[0].feedTimeStamp, '2026-09-10T22:40:35Z');
   assert.equal(rows[0].outsBefore, 2);
@@ -161,7 +162,7 @@ await check('extractGameReviews uses official pitch/play timestamps, never retri
   assert.equal(rows[0].runnersBefore.second, 'Wyatt Langford');
 });
 
-await check('pitch-level review keeps its own immutable pitch startTime as later pitches happen', () => {
+await check('pitch-level review keeps its immutable anchor & pitch startTime as later pitches happen', () => {
   const livePa = {
     gamePk: 900,
     metaData: { timeStamp: '20260602_014605' },
@@ -189,9 +190,10 @@ await check('pitch-level review keeps its own immutable pitch startTime as later
     },
   };
   const r1 = Reviews.extractGameReviews(livePa)[0];
-  assert.equal(r1.anchorTimestamp, '2026-06-02T01:45:37.730Z');
+  assert.equal(r1.anchorTimestamp, '2026-06-02T01:45:00.000Z');
+  assert.equal(r1.pitchStartTime, '2026-06-02T01:45:37.730Z');
 
-  // Later pitches advance about.endTime by 90 seconds — pitch 3's anchor MUST NOT move!
+  // Later pitches advance about.endTime by 90 seconds — pitch 3's anchor & pitchStartTime MUST NOT move!
   livePa.liveData.plays.allPlays[0].about.endTime = '2026-06-02T01:47:30.000Z';
   livePa.liveData.plays.allPlays[0].playEvents.push({
     index: 3, pitchNumber: 4, isPitch: true,
@@ -199,23 +201,23 @@ await check('pitch-level review keeps its own immutable pitch startTime as later
     details: { description: 'Foul' },
   });
   const r2 = Reviews.extractGameReviews(livePa)[0];
-  assert.equal(r2.anchorTimestamp, '2026-06-02T01:45:37.730Z');
-  assert.equal(r2.eventTimestamp, '2026-06-02T01:45:37.730Z');
+  assert.equal(r2.anchorTimestamp, '2026-06-02T01:45:00.000Z');
+  assert.equal(r2.pitchStartTime, '2026-06-02T01:45:37.730Z');
 });
 
 /* ------------------------------------------- 3. Non-jumping stable sorting */
 
 await check('compareEntries sorts newest-first with deterministic total tie-breaking', () => {
   const e1 = { id: '1:5:pitch1:MJ', gamePk: 1, inning: 2, halfInning: 'top', atBatIndex: 5,
-    reviewScope: 'event', playIndex: 1, timestamp: '2026-06-01T20:00:00Z' };
+    reviewScope: 'event', playIndex: 1, timestamp: '2026-06-01T20:00:00Z', timestampSource: 'about.endTime' };
   const e2 = { id: '1:5:play:MC', gamePk: 1, inning: 2, halfInning: 'top', atBatIndex: 5,
-    reviewScope: 'play', playIndex: null, timestamp: '2026-06-01T20:00:00.000Z' };
+    reviewScope: 'play', playIndex: null, timestamp: '2026-06-01T20:00:00.000Z', timestampSource: 'about.endTime' };
   const e3 = { id: '2:10:play:MA', gamePk: 2, inning: 4, halfInning: 'bottom', atBatIndex: 10,
-    reviewScope: 'play', playIndex: null, timestamp: '2026-06-01T20:00:00Z' };
+    reviewScope: 'play', playIndex: null, timestamp: '2026-06-01T20:00:00Z', timestampSource: 'about.endTime' };
   const e4 = { id: '3:1:play:NH', gamePk: 3, inning: 1, halfInning: 'top', atBatIndex: 1,
-    timestamp: '2026-06-01T20:05:12.500Z' };
+    timestamp: '2026-06-01T20:05:12.500Z', timestampSource: 'about.endTime' };
   const e5 = { id: '4:1:play:MF', gamePk: 4, inning: 9, halfInning: 'bottom', atBatIndex: 70,
-    timestamp: '' };
+    timestamp: null, timestampSource: null };
 
   const forward = [e1, e2, e3, e4, e5].sort(Reviews.compareEntries).map((x) => x.id);
   const reverse = [e5, e4, e3, e2, e1].sort(Reviews.compareEntries).map((x) => x.id);
@@ -427,7 +429,7 @@ await check('diffSnapshots ignores first completion of live PA, catches earned/u
 
 /* ------------------------------------------- 6. Sound alert & all events */
 
-await check('ReplayFeed ~3s raindrop chime triggers on all alertable events incl. scoring_change & os_pending', async () => {
+await check('ReplayFeed ~3s raindrop chime works via Test Sound & suppresses initial baseline chime', async () => {
   const html = fs.readFileSync(path.join(REPO_ROOT, 'reviews.html'), 'utf8');
   const oscStopped = [];
   const dom = new JSDOM(html, {
@@ -491,26 +493,19 @@ await check('ReplayFeed ~3s raindrop chime triggers on all alertable events incl
   assert.ok(!cardText.includes('code MC'), 'card must not contain raw code MC');
   assert.ok(!cardText.includes('Official payload:'), 'card must not contain Official payload');
   assert.ok(!cardText.includes('Before-review score was not observed'), 'card must not contain legacy note');
-  const timeEl = w.document.querySelector('#feed-list article.feed-card time.event-time');
-  assert.ok(timeEl, 'card must render an official <time class="event-time">');
-  assert.equal(timeEl.getAttribute('datetime'), '2026-09-10T22:40:25.502Z');
+  const timeEl = w.document.querySelector('#feed-list article.feed-card time[datetime]');
+  assert.ok(timeEl, 'card must render an official <time datetime="...">');
+  assert.equal(timeEl.getAttribute('datetime'), '2026-09-10T22:40:35.578Z');
 
-  // Test sound button plays ~3.0s raindrop audio!
+  // Test sound button plays ~3.0s raindrop audio even when sound is muted!
+  assert.equal(oscStopped.length, 0, 'initial baseline scan must not chime spuriously');
   assert.ok(w.ReplayFeed.testSound(), 'testSound() should return true');
   const maxDur = Math.max(...oscStopped) - 10.01;
   assert.ok(maxDur >= 2.8 && maxDur <= 3.3, 'expected ~3s raindrop sound, got ' + maxDur.toFixed(2) + 's');
-
-  // Alertability includes challenge, review, boundary, os_pending, AND scoring_change!
-  for (const cat of ['challenge', 'review', 'boundary', 'os_pending', 'scoring_change']) {
-    assert.equal(w.ReplayFeed.isRowAlertable({ category: cat }), true, cat + ' should trigger alerts');
-  }
-  assert.equal(w.ReplayFeed.isRowAlertable({ category: 'irregularity' }), false);
-  assert.equal(w.ReplayFeed.isRowAlertable({ category: 'abs' }), false);
-  // Toggling +ABS enables ABS sound alerts
-  const absBox = w.document.getElementById('abs-sound-toggle');
-  absBox.checked = true;
-  absBox.dispatchEvent(new w.Event('change'));
-  assert.equal(w.ReplayFeed.isRowAlertable({ category: 'abs' }), true);
+  // Test button click in DOM updates feedback & poll-rate selector exists.
+  w.document.getElementById('sound-test-btn').click();
+  assert.match(w.document.getElementById('sound-feedback').textContent, /raindrop/i);
+  assert.ok(w.document.getElementById('poll-rate-select'), 'poll-rate selector present');
   dom.window.close();
 });
 
