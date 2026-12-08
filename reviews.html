@@ -28,6 +28,8 @@
       <span class="brand-sub">replay feed · all games</span>
     </div>
     <a class="btn btn-ghost" href="index.html">← Scoreboard</a>
+    <a class="btn btn-ghost" href="scoring.html" title="Separate persistent log for official scoring pending & scoring changes (decoupled from alerts)">✏️ Scoring Log</a>
+    <a class="btn btn-ghost" href="flagged.html" title="Verified audit & flagged irregularities">Flagged</a>
     <div class="date-nav">
       <button class="btn btn-ghost" onclick="ReplayFeed.prevDay()" title="Previous day">←</button>
       <input type="date" id="date-picker" onchange="ReplayFeed.pickDate()" aria-label="Game date">
@@ -36,8 +38,17 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle alert sound — a gentle raindrop chime for new challenges/reviews/boundary calls, official-scorer pending rulings and official scoring changes (not ABS), and the same chime whenever an active review could remove a run already on the scoreboard">🔇 Sound Off</button>
-      <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
+      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle pleasant 3-second raindrop alert sound for all alert-feed events (challenges, reviews, boundary calls, official-scorer pending rulings, scoring changes, runs at risk, and live ruling transitions)">🔇 Sound Off</button>
+      <button id="sound-test-btn" class="btn btn-ghost" title="Play a 3-second raindrop chime now to test that alert audio works">💧 Test Sound</button>
+      <label class="abs-sound-opt" title="Also play the raindrop chime for ABS pitch challenges">
+        <input type="checkbox" id="abs-sound-toggle"> +ABS
+      </label>
+      <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for active reviews and run-at-risk alerts">⚪ Run Alerts Off</button>
+      <select id="poll-rate-select" class="btn btn-ghost poll-select" aria-label="Live poll interval" title="Live polling speed while MLB games are in progress (1.5s status sweep runs in parallel)">
+        <option value="2000">Poll: 2s</option>
+        <option value="5000">Poll: 5s</option>
+        <option value="10000">Poll: 10s</option>
+      </select>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
       <div class="live-pill" title="Polling the MLB StatsAPI">
@@ -46,10 +57,13 @@
     </div>
   </header>
 
+  <div id="sound-feedback" class="sound-feedback" role="status" aria-live="polite"></div>
   <div id="banner" class="banner"></div>
 
   <main class="reviews-main">
     <section id="active-strip" class="active-strip-wrap"></section>
+
+    <section id="live-states-wrap" class="live-states-wrap"></section>
 
     <section id="feed-stats" class="reviews-summary-bar"></section>
 
