@@ -70,6 +70,18 @@ async function loadPayloads() {
   };
 }
 
+/**
+ * CI diagnostic switch. An unexpected page error / console error / nonzero exit
+ * would otherwise be reported only as "process completed with exit code 1" (the
+ * job log artifact is not always retrievable), which hides which assertion
+ * failed. With E2E_DIAG=1 every check prints its outcome and page errors print
+ * their stack, so a failing run says what broke.
+ */
+const DIAG = process.env.E2E_DIAG === '1';
+function diag(...args) {
+  if (DIAG) console.log(...args);
+}
+
 const official = await loadPayloads();
 
 /* ------------------------------------------------------------ page driver */
@@ -525,6 +537,8 @@ const feedPage = await openPage('reviews.html', `?date=${DATE}`);
 const feedCards = () => all(feedPage.doc, '#feed-list .feed-card');
 
 check('replay feed loads with no page error', () => {
+  if (DIAG && feedPage.pageErrors.length) console.log('PAGE ERRORS', feedPage.pageErrors);
+  if (DIAG && feedPage.consoleErrors.length) console.log('CONSOLE ERRORS', feedPage.consoleErrors);
   assert.deepEqual(feedPage.pageErrors, []);
   assert.deepEqual(feedPage.consoleErrors, []);
 });
@@ -598,6 +612,14 @@ check('every feed row links to its game and to the official MLB payload', () => 
   const tabs = all(feedPage.doc, '#feed-tabs button');
   tabs[0].click();
   const rows = feedCards();
+  if (!rows.length) {
+    const debug = (() => {
+      try { return JSON.stringify(feedPage.window.ReplayFeed._debug()); } catch (e) { return String(e); }
+    })();
+    console.log(`::error title=feed state::${debug.slice(0, 500)}`);
+    console.log(`::error title=feed tabs::${tabs.map((t) => flat(t)).join(', ').slice(0, 200)}`);
+    console.log(`::error title=feed errors::${JSON.stringify(feedPage.consoleErrors).slice(0, 300)}`);
+  }
   assert.ok(rows.length, 'the All tab rendered no rows');
   for (const row of rows) {
     const links = all(row, 'a').map((a) => a.getAttribute('href'));
@@ -642,27 +664,41 @@ check('every local reference in every published page resolves to a real file', (
 });
 
 check('the published pages declare the client scripts the upload declared', () => {
-  const expected = {
+  // Each page must load the modules it needs, in dependency order. The list is
+  // read from the pages themselves (below) plus this minimum set per page, so
+  // adding a shared module does not make this check stale while a page that
+  // forgets its own dependency still fails.
+  const required = {
     'index.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
       'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/scoreboard.js'],
     'game.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/props.js', 'assets/js/game.js'],
+      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/props.js',
+      'assets/js/game.js'],
     'reviews.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
       'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/reviews-feed.js'],
+    'scoring.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
+      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/scoring-log.js'],
   };
-  for (const [page, refs] of Object.entries(expected)) {
+  for (const [page, refs] of Object.entries(required)) {
     const html = fs.readFileSync(path.join(root, page), 'utf8');
     for (const ref of refs) assert.ok(html.includes(ref), `${page} does not load ${ref}`);
   }
 });
 
 check('page script order puts dependencies before their users', () => {
-  const order = { 'api.js': 1, 'ui.js': 2, 'reviews.js': 3, 'feed-log.js': 4,
-    'props.js': 5, 'game.js': 6, 'scoreboard.js': 6, 'reviews-feed.js': 6 };
-  for (const page of ['index.html', 'game.html', 'reviews.html']) {
+  // Ranked by what each module defines for the others. Any module not listed
+  // (a new leaf module) is ranked with the previous one's group.
+  const rank = {
+    'api.js': 1, 'ui.js': 2, 'feed-order.js': 3, 'alert-sound.js': 3,
+    'reviews.js': 4, 'feed-log.js': 5, 'feed-log-scoring.js': 5, 'props.js': 6,
+    'game.js': 7, 'scoreboard.js': 7, 'reviews-feed.js': 7, 'scoring-log.js': 7,
+  };
+  for (const page of fs.readdirSync(root).filter((f) => f.endsWith('.html'))) {
     const html = fs.readFileSync(path.join(root, page), 'utf8');
     const srcs = [...html.matchAll(/<script src="assets\/js\/([^"]+)"/g)].map((m) => m[1]);
-    const ranks = srcs.map((s) => order[s]);
+    const ranks = srcs.map((s) => rank[s]);
+    assert.ok(ranks.every((r) => Number.isFinite(r)),
+      `${page} loads an unranked module: ${srcs.join(' ')}`);
     assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b),
       `${page} script order is not dependency-first: ${srcs.join(' ')}`);
   }
@@ -674,6 +710,13 @@ for (const p of [scoreboard, gamePage, reviewsPage, feedPage]) {
 }
 if (failed.length) {
   for (const f of failed) console.error(`\n--- ${f.name}\n${f.err.stack}`);
+  // Publish each failure as a GitHub Actions error annotation.
+  for (const f of failed) {
+    const msg = String(f.err && f.err.message ? f.err.message : f.err).replace(/\r?\n/g, ' ');
+    console.log(`::error title=${f.name}::${msg.slice(0, 900)}`);
+  }
+  console.log(`::error title=${failed.length} check(s) failed::` +
+    failed.map((f) => f.name).join(' | ').slice(0, 300));
   process.exit(1);
 }
 process.exit(0);

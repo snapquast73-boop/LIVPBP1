@@ -94,7 +94,7 @@
   }
 
   function setStatus(text) {
-    var el = document.getElementById('scoring-status-line');
+    var el = document.getElementById('status-line') || document.getElementById('scoring-status-line');
     if (el) el.textContent = text;
   }
 
@@ -455,7 +455,7 @@
     var changes = rows.filter(function (r) { return r.category === 'scoring_change'; }).length;
     var boxes = [
       ['Total Logged', rows.length],
-      ['Pending Now', pendingNow],
+      ['Pending Rulings', pendingNow],
       ['Resolved Pending', resolvedPending],
       ['Scoring Changes', changes],
     ];

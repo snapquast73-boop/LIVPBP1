@@ -68,6 +68,8 @@
   var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
   var lastChimeAt = 0;
+  var lastAlertAt = 0;
+  var lastFeedSignature = '';
   var seenEntries = {};
   var audioCtx = null;
   var registryReady = Promise.resolve();
@@ -510,12 +512,15 @@
         row.category !== 'irregularity';
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
-    if (!result.isInitial && (alertable.length || riskNow.length)) {
-      chime();
-      if (riskNow.length) {
-        notify('Runs at risk', riskNow.map(function (r) {
-          return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
-        }).join('\n'));
+    if (alertable.length || riskNow.length) {
+      lastAlertAt = Date.now();
+      if (!result.isInitial) {
+        chime();
+        if (riskNow.length) {
+          notify('Runs at risk', riskNow.map(function (r) {
+            return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
+          }).join('\n'));
+        }
       }
     }
     baselineReady = true;
@@ -626,8 +631,23 @@
       '</div></div>';
   }
 
+  function renderAlertStatus() {
+    var el = document.getElementById('alert-status');
+    if (!el) return;
+    if (!lastAlertAt) {
+      el.innerHTML = '';
+      return;
+    }
+    var ts = typeof UI.formatTimeSeconds === 'function'
+      ? UI.formatTimeSeconds(new Date(lastAlertAt).toISOString())
+      : UI.formatTime(new Date(lastAlertAt).toISOString());
+    el.innerHTML = '<div class="alert-health" role="status">🔔 Last alert ' +
+      UI.esc(ts) + (soundOn ? '' : ' · sound is off') + '</div>';
+  }
+
   function renderAll() {
     renderStats();
+    renderAlertStatus();
     renderLiveStates();
     renderTabs();
     renderScoringLog();
@@ -904,7 +924,11 @@
           ? UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr)
           : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
           '<span class="muted"> · ' + UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' +
-          UI.esc(e.label || '') + '</span></div>' +
+          UI.esc(e.label || '') + '</span>' +
+          (e.timestamp && eventTime ? ' <span class="evt-time nowrap">🕒 ' +
+            UI.esc(new Date(e.timestamp).toLocaleTimeString(undefined, {
+              hour: 'numeric', minute: '2-digit', second: '2-digit',
+            })) + '</span>' : '') + '</div>' +
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
@@ -927,10 +951,18 @@
     var el = document.getElementById('feed-list');
     if (!el) return;
     var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
+    var signature = currentDate + '::' + currentTab + '::' + rows.map(function (r) {
+      return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' +
+        (r.runsAtRisk || 0) + '|' + ((r.beforeState && r.beforeState.observedLive) ? 1 : 0);
+    }).join(';');
     if (!rows.length) {
+      if (lastFeedSignature === signature) return;
+      lastFeedSignature = signature;
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;
     }
+    if (signature === lastFeedSignature) return;
+    lastFeedSignature = signature;
     el.innerHTML = rows.map(entryHtml).join('');
   }
 
@@ -967,6 +999,15 @@
     pickDate: pickDate,
     chime: chime,
     testSound: testSound,
+    _debug: function () {
+      return {
+        tab: currentTab,
+        scoringLogTab: scoringLogTab,
+        categories: (log.entries || []).map(function (e) { return e.category; }),
+        irregularities: Object.keys(log.irregularities || {}),
+        rendered: document.querySelectorAll('#feed-list .feed-card').length,
+      };
+    },
   };
   document.addEventListener('DOMContentLoaded', init);
 })(window);

@@ -498,7 +498,7 @@ const server = http.createServer((req, res) => {
   }
 
   // --- Isolated Scoring Log API (decoupled from /api/feed-log alerts) ---
-  if (pathname === '/api/scoring-log' && req.method === 'GET') {
+  if ((pathname === '/api/scoring-log' || pathname === '/api/feed-log/scoring') && req.method === 'GET') {
     const dateStr = reqUrl.searchParams.get('date');
     if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
       sendError(res, 400, 'Missing or invalid ?date=YYYY-MM-DD');
@@ -518,7 +518,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (pathname === '/api/scoring-log' && req.method === 'POST') {
+  if ((pathname === '/api/scoring-log' || pathname === '/api/feed-log/scoring') && req.method === 'POST') {
     let body = '';
     let size = 0;
     let aborted = false;
