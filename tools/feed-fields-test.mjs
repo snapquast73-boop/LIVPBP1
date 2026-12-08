@@ -65,7 +65,8 @@ check('FEED_FIELDS lists the team-name keys used by the challenger fallback', ()
 /* ------------------------------------------- pitch-level review extraction */
 
 const ctx = createSandbox();
-loadScripts(ctx, ['assets/js/ui.js', 'assets/js/api.js', 'assets/js/reviews.js']);
+loadScripts(ctx, ['assets/js/ui.js', 'assets/js/feed-order.js', 'assets/js/api.js',
+  'assets/js/reviews.js']);
 const Reviews = ctx.Reviews;
 Reviews.buildStatusMap(readFixture('game-status.json'));
 

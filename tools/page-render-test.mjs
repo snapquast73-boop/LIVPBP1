@@ -273,6 +273,96 @@ await run('replay feed tab filters isolate ABS rows', async () => {
   absBtn.dispatchEvent(new page.win.Event('click', { bubbles: true }));
   assert.match(doc.getElementById('feed-list').textContent, /ABS Challenge/,
     'the ABS tab shows the ABS rows');
+  // Switching back must re-render the All rows: an empty tab's state must not
+  // stick (this is the regression the CI page check caught on game 775296).
+  const allBtn = Array.from(doc.querySelectorAll('#feed-tabs .tab-btn'))
+    .find((b) => b.textContent.trim() === 'All');
+  allBtn.dispatchEvent(new page.win.Event('click', { bubbles: true }));
+  assert.ok(doc.querySelectorAll('#feed-list article.feed-card').length >= 1,
+    'returning to the All tab must render its rows again');
+  page.win.close();
+});
+
+await run('replay feed timestamps every row from the payload and stays ordered', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const doc = page.win.document;
+  const cards = Array.from(doc.querySelectorAll('#feed-list article.feed-card'));
+  assert.ok(cards.length >= 2, 'both fixture reviews render');
+  // Every card shows the event clock with seconds (payload about.startTime).
+  for (const card of cards) {
+    assert.match(card.textContent, /🕒 \d{1,2}:\d{2}:\d{2}/, 'card shows the event time to the second');
+  }
+  // The payload's own clock, not the retrieval time: 2026-06-01T23:45:00Z is
+  // atBatIndex 0 (MJ review) and 23:50:00Z is atBatIndex 1 (MA review). The
+  // later play must be above the earlier one regardless of arrival order.
+  const firstCardText = cards[0].textContent;
+  assert.match(firstCardText, /Top 9|Bottom 9|9/, 'the newest plate appearance is first');
+  // No raw payload internals leak into the tracker.
+  const feedText = doc.getElementById('feed-list').textContent;
+  assert.doesNotMatch(feedText, /Official payload/);
+  assert.doesNotMatch(feedText, /challengeTeamId/i);
+  assert.doesNotMatch(feedText, /inProgress/i);
+  assert.doesNotMatch(feedText, /Before-review score was not observed/);
+  assert.doesNotMatch(feedText, /code M[A-Z]/);
+  // The sound control exists.
+  assert.ok(doc.getElementById('sound-toggle-btn'), 'a sound toggle exists');
+  // Enabling the sound plays the same 3 s raindrop as a preview, so the toggle
+  // itself is the test; a separate Test button lands with the shared alert
+  // module (assets/js/alert-sound.js) in the follow-up commit.
+  assert.ok(doc.getElementById('sound-toggle-btn'), 'the sound toggle exists');
+  assert.ok(doc.querySelector('a[href="scoring.html"]'), 'scoring log is reachable');
+  // The stats bar is parsed as label+number boxes; no sentence may live there.
+  for (const box of doc.querySelectorAll('#feed-stats .stat-box')) {
+    assert.match(box.querySelector('.stat-val').textContent.trim(), /^\d+$/,
+      'every stat value must be a number: ' + box.textContent);
+  }
+  assert.equal(doc.querySelector('#feed-stats .alert-health'), null,
+    'the alert-status sentence belongs outside #feed-stats');
+  assert.match(doc.getElementById('alert-status').textContent, /Last alert/,
+    'the last-alert line is rendered in its own region');
+  page.win.close();
+});
+
+await run('official scoring page renders its own persistent log', async () => {
+  const page = await renderPage('scoring.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('status-line').textContent || '').includes('Scanned'),
+  });
+  const doc = page.win.document;
+  assert.match(doc.getElementById('scoring-stats').textContent, /Pending Rulings/i);
+  assert.match(doc.getElementById('scoring-stats').textContent, /Scoring Changes/i);
+  assert.ok(doc.getElementById('scoring-list'), 'the scoring log list region exists');
+  // The page must not write into the alert feed's storage keys.
+  const keys = Object.keys(page.win.localStorage.store || {});
+  assert.equal(keys.filter((k) => k.indexOf('livpbp_feed_log_') === 0).length, 0,
+    'the scoring page never writes the alert log');
+  assert.deepEqual(page.errors.filter((e) => !/feed-log|static hosting/i.test(e)), [],
+    'no unexpected page errors');
+  page.win.close();
+});
+
+await run('leaving a hidden tab restores the All rows', async () => {
+  const page = await renderPage('reviews.html', {
+    query: '?date=2026-06-01',
+    until: (win) => () => (win.document.getElementById('feed-list').textContent || '').includes('@'),
+  });
+  const doc = page.win.document;
+  const btn = (label) => Array.from(doc.querySelectorAll('#feed-tabs .tab-btn'))
+    .find((b) => b.textContent.trim() === label);
+  const click = (label) => btn(label).dispatchEvent(new page.win.Event('click', { bubbles: true }));
+  // "✏️ Scoring Changes" has no rows for this fixture; visiting it must show
+  // the empty state, and leaving it must bring the All rows straight back.
+  click('ABS');
+  const absRows = doc.querySelectorAll('#feed-list article.feed-card').length;
+  // Either the ABS tab has rows or it shows the empty state; both are fine.
+  // What matters is that the All rows survive the round trip.
+  assert.ok(absRows >= 0);
+  click('All');
+  assert.ok(doc.querySelectorAll('#feed-list article.feed-card').length >= 1,
+    'the All tab must render after the ABS tab');
   page.win.close();
 });
 

@@ -26,7 +26,8 @@ function check(name, fn) {
 }
 
 const ctx = createSandbox();
-loadScripts(ctx, ['assets/js/ui.js', 'assets/js/api.js', 'assets/js/reviews.js']);
+loadScripts(ctx, ['assets/js/ui.js', 'assets/js/feed-order.js', 'assets/js/api.js',
+  'assets/js/reviews.js']);
 const Reviews = ctx.Reviews;
 
 const registry = readFixture('game-status.json');

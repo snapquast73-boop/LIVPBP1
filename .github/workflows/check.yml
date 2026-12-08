@@ -2,7 +2,10 @@ name: Check scoreboard
 on:
   pull_request:
   push:
-    branches: [main]
+    # Also on working branches: the page checks are the ones most likely to be
+    # broken by a client change, and a branch that is never checked only moves
+    # the failure into the merge commit.
+    branches: ['main', 'arena/**']
   workflow_dispatch:
   schedule:
     # Upstream contract drift shows up here even with no open pull request.
@@ -45,6 +48,10 @@ jobs:
         # eventTypes and compares each page's rendered DOM with them. No expected
         # value in that file is hand-typed.
         run: npm run -s test:pages
+        env:
+          # Print every check outcome and the page/console error text, so a
+          # failure names the assertion that broke instead of only the exit code.
+          E2E_DIAG: '1'
 
       - name: Report the official endpoints compared against
         if: always()

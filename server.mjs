@@ -65,6 +65,14 @@ function getLogFilePath(dateStr) {
   return path.join(DATA_DIR, `feed-log-${dateStr}.json`);
 }
 
+/** Scoring-log files live under data/scoring/, apart from the alert log. */
+function getScoringLogFilePath(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const dir = path.join(DATA_DIR, 'scoring');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, `scoring-log-${dateStr}.json`);
+}
+
 function readLogFromDisk(dateStr) {
   const filePath = getLogFilePath(dateStr);
   if (!filePath || !fs.existsSync(filePath)) return null;
@@ -137,6 +145,16 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
     }
   });
 
+  // Keep every entry's event time explicit: a persisted row that predates the
+  // event-time fields is carried as 'reported' (the instant it was first
+  // stored), never silently treated as an official play time.
+  entryMap.forEach((entry, key) => {
+    if (!entry || entry.timestampBasis) return;
+    entry.timestampBasis = 'reported';
+    if (!Number.isFinite(Number(entry.firstSeen))) entry.firstSeen = now;
+    entryMap.set(key, entry);
+  });
+
   // Merge snapshots (per gamePk -> atBatIndex)
   const mergedSnapshots = { ...(existing.snapshots || {}) };
   if (incoming.snapshots && typeof incoming.snapshots === 'object') {
@@ -171,11 +189,30 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
     ...(Array.isArray(incoming.settled) ? incoming.settled : []),
   ]);
 
+  const ordered = orderList.map((k) => entryMap.get(k)).filter(Boolean);
+  // Same rule as the client: newest event first (official play clock when the
+  // row has one, otherwise the instant the row was reported).
+  const timeOf = (row) => {
+    const official = Date.parse(row.eventStart || row.eventEnd || '');
+    if (Number.isFinite(official)) return official;
+    if (row.timestampBasis === 'reported') {
+      const t = Date.parse(row.timestamp || '');
+      if (Number.isFinite(t)) return t;
+    }
+    return -Infinity;
+  };
+  ordered.sort((x, y) => {
+    const tx = timeOf(x);
+    const ty = timeOf(y);
+    if (tx !== ty) return ty - tx;
+    return String(x.id).localeCompare(String(y.id));
+  });
+
   return {
     v: 1,
     date: dateStr,
     savedAt: now,
-    entries: orderList.map((k) => entryMap.get(k)).filter(Boolean),
+    entries: ordered,
     order: orderList,
     snapshots: mergedSnapshots,
     irregularities: mergedIrregularities,
@@ -247,6 +284,85 @@ function writeLogToDisk(dateStr, payload) {
     return merged;
   } catch (err) {
     console.error(`[server] failed to write feed log for ${dateStr}:`, err);
+    return false;
+  }
+}
+
+/** Read the scoring log for one date (its own directory, own files). */
+function readScoringLogFromDisk(dateStr) {
+  const filePath = getScoringLogFilePath(dateStr);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    console.warn(`[server] failed to read scoring log for ${dateStr}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Merge and persist the scoring log. Merged by row id:
+ *   - earliest firstSeen wins (when the page first saw the row);
+ *   - the event's own timestamp is kept unless the new copy has an official
+ *     one and the stored copy does not;
+ *   - rows are ordered newest event first, exactly like the client.
+ */
+function mergeScoringLogPayloads(existing, incoming, dateStr) {
+  const rowsById = new Map();
+  const mergeRow = (prev, next) => {
+    if (!prev) return { ...next };
+    const merged = { ...prev, ...next };
+    const a = Number(prev.firstSeen);
+    const b = Number(next.firstSeen);
+    if (Number.isFinite(a) && (!Number.isFinite(b) || a < b)) merged.firstSeen = a;
+    const prevOfficial = prev.timestampBasis === 'official' || !!(prev.eventStart || prev.eventEnd);
+    const nextOfficial = next.timestampBasis === 'official' || !!(next.eventStart || next.eventEnd);
+    if (prevOfficial && !nextOfficial && prev.timestamp) merged.timestamp = prev.timestamp;
+    return merged;
+  };
+  const source = [
+    ...((existing && Array.isArray(existing.rows)) ? existing.rows : []),
+    ...(Array.isArray(incoming.rows) ? incoming.rows : []),
+  ];
+  source.forEach((row) => {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string') return;
+    rowsById.set(row.id, mergeRow(rowsById.get(row.id), row));
+  });
+  const timeOf = (row) => {
+    const official = Date.parse(row.eventStart || row.eventEnd || '');
+    if (Number.isFinite(official)) return official;
+    if (row.timestampBasis === 'reported') {
+      const reported = Date.parse(row.timestamp || '');
+      if (Number.isFinite(reported)) return reported;
+    }
+    return -Infinity;
+  };
+  const rows = [...rowsById.values()].sort((x, y) => {
+    const tx = timeOf(x);
+    const ty = timeOf(y);
+    if (tx !== ty) return ty - tx;
+    const gx = Number(x.atBatIndex);
+    const gy = Number(y.atBatIndex);
+    if (String(x.gamePk) === String(y.gamePk) && Number.isFinite(gx) && Number.isFinite(gy) && gx !== gy) {
+      return gy - gx;
+    }
+    return String(x.id).localeCompare(String(y.id));
+  }).slice(0, 2000);
+  return { v: 1, date: dateStr, savedAt: Date.now(), rows };
+}
+
+function writeScoringLogToDisk(dateStr, payload) {
+  const filePath = getScoringLogFilePath(dateStr);
+  if (!filePath) return false;
+  try {
+    const existing = readScoringLogFromDisk(dateStr);
+    const merged = mergeScoringLogPayloads(existing, payload, dateStr);
+    const tempPath = `${filePath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tempPath, JSON.stringify(merged, null, 2), 'utf8');
+    fs.renameSync(tempPath, filePath);
+    return merged;
+  } catch (err) {
+    console.error(`[server] failed to write scoring log for ${dateStr}:`, err);
     return false;
   }
 }
@@ -379,6 +495,54 @@ const server = http.createServer((req, res) => {
           });
         } else {
           sendError(res, 500, 'Failed to save feed log to disk');
+        }
+      } catch (err) {
+        sendError(res, 400, `JSON parse error: ${err.message}`);
+      }
+    });
+    return;
+  }
+
+  /* --- Official Scoring log (separate store, separate files) --------------
+   * The scoring log is deliberately NOT part of the replay feed's files: a
+   * write here can never rewrite, trim or reorder the alert log. Rows are
+   * merged by id, keeping the earliest firstSeen and the event's own time.
+   */
+  if ((pathname === '/api/feed-log/scoring' || pathname === '/api/log/scoring') && req.method === 'GET') {
+    const dateStr = reqUrl.searchParams.get('date');
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      sendError(res, 400, 'date query parameter in YYYY-MM-DD format is required');
+      return;
+    }
+    const log = readScoringLogFromDisk(dateStr);
+    sendJSON(res, 200, log || { v: 1, date: dateStr, savedAt: Date.now(), rows: [] });
+    return;
+  }
+
+  if ((pathname === '/api/feed-log/scoring' || pathname === '/api/log/scoring') && req.method === 'POST') {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 20 * 1024 * 1024) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Payload too large' }));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body);
+        if (!payload || typeof payload !== 'object' || payload.v !== 1 ||
+          !payload.date || !/^\d{4}-\d{2}-\d{2}$/.test(payload.date)) {
+          sendError(res, 400, 'Invalid payload: must be object with v: 1 and valid date (YYYY-MM-DD)');
+          return;
+        }
+        const saved = writeScoringLogToDisk(payload.date, payload);
+        if (saved) {
+          sendJSON(res, 200, { ok: true, date: payload.date, savedAt: saved.savedAt, rowsCount: saved.rows.length });
+        } else {
+          sendError(res, 500, 'Failed to save scoring log to disk');
         }
       } catch (err) {
         sendError(res, 400, `JSON parse error: ${err.message}`);

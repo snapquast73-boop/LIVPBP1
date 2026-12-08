@@ -19,8 +19,14 @@
 
   // Five-second live cadence is an app polling target, not an MLB delivery SLA.
   // MLB's HTTP 429 quiet window always overrides it.
-  var LIVE_SCAN_MS = 5000;
-  var IDLE_SCAN_MS = 60000;
+  // 4 s while any game is live: the fastest cadence this client asks for. It is
+  // a polling target, not a claim about MLB's own delivery speed; the HTTP 429
+  // quiet window always overrides it. Final games are re-read every 2 min so a
+  // post-game official scoring change is still seen; 30 s is the idle pace.
+  var LIVE_SCAN_MS = 4000;
+  var FINAL_SCAN_MS = 120000;
+  var MAX_IN_FLIGHT = 4;
+  var IDLE_SCAN_MS = 30000;
   var SOUND_COOLDOWN_MS = 2500;
 
   // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
@@ -61,6 +67,7 @@
   var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
   var lastChimeAt = 0;
+  var lastAlertAt = 0;
   var seenEntries = {};
   var audioCtx = null;
   var registryReady = Promise.resolve();
@@ -161,6 +168,13 @@
     }
     paintButtons();
 
+    var testBtn = document.getElementById('sound-test-btn');
+    if (testBtn) {
+      testBtn.addEventListener('click', function () {
+        chime(true); // force a preview, independent of the on/off state
+        setStatus('Alert sound test — this is the sound every new feed event plays.');
+      });
+    }
     if (soundBtn) {
       soundBtn.addEventListener('click', function () {
         soundOn = !soundOn;
@@ -241,13 +255,63 @@
 
   /* ------------------------------------------------------------------ scan */
 
+  var SCHEDULE_TTL_MS = 12000;
+  var cachedSlate = [];
+  var cachedSlateAt = 0;
+  var cachedSlateDate = '';
+
+  function slateIsFresh() {
+    return cachedSlateDate === currentDate && cachedSlate.length > 0 &&
+      (Date.now() - cachedSlateAt) < SCHEDULE_TTL_MS;
+  }
+
+  /**
+   * Fetch the scanned game feeds inside a small concurrency window: a 15-game
+   * slate neither fires 15 simultaneous requests (which the API may throttle)
+   * nor serialises into one slow round trip per game. Recent round trips are
+   * kept so the status line can report the fastest one.
+   */
+  var feedLatency = [];
+
+  function fetchFeeds(gamePks) {
+    var results = new Array(gamePks.length);
+    var next = 0;
+    function worker() {
+      if (next >= gamePks.length) return Promise.resolve();
+      var i = next;
+      next += 1;
+      var startedAt = Date.now();
+      return MLBAPI.getGameLive(gamePks[i], { fields: FEED_FIELDS, retries: 0, timeout: 8000 })
+        .then(function (feed) {
+          results[i] = feed;
+          feedLatency.push(Date.now() - startedAt);
+          if (feedLatency.length > 40) feedLatency.shift();
+        })
+        .catch(function () { results[i] = null; })
+        .then(worker);
+    }
+    var workers = [];
+    for (var w = 0; w < Math.min(MAX_IN_FLIGHT, gamePks.length); w += 1) workers.push(worker());
+    return Promise.all(workers).then(function () { return results; });
+  }
+
+  function fastestFeedMs() {
+    if (!feedLatency.length) return NaN;
+    return Math.min.apply(null, feedLatency);
+  }
+
   function scheduleNextScan(games) {
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
     if (ticker) { clearInterval(ticker); ticker = null; }
     var live = (games || []).some(function (g) {
       return g.status && g.status.abstractGameState === 'Live';
     });
-    var delay = live ? LIVE_SCAN_MS : IDLE_SCAN_MS;
+    var finished = (games || []).some(function (g) {
+      return g.status && g.status.abstractGameState === 'Final';
+    });
+    // A finished game is still re-read: MLB edits official scoring after the
+    // final out, which is exactly the change the scoring log must capture.
+    var delay = live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS);
     countdown = Math.round(delay / 1000);
     paintCountdown();
     ticker = setInterval(function () {
@@ -269,21 +333,31 @@
     var dateAtScan = currentDate;
     setStatus('Scanning games for reviews & challenges…');
 
-    registryReady.then(function () {
-      return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
-    })
-      .then(function (sched) {
+    // The slate changes state rarely (Preview → Live → Final), so it is cached
+    // for 12 s: between those requests the loop goes straight to the game
+    // feeds, which is where alert latency actually lives.
+    var slate = slateIsFresh()
+      ? Promise.resolve(cachedSlate)
+      : registryReady.then(function () {
+        return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
+      }).then(function (sched) {
         var dates = sched.dates || [];
         var games = dates.length ? (dates[0].games || []) : [];
+        cachedSlate = games;
+        cachedSlateAt = Date.now();
+        cachedSlateDate = currentDate;
+        return games;
+      });
+
+    slate
+      .then(function (games) {
         var scannable = games.filter(function (g) {
           return g.status && g.status.abstractGameState !== 'Preview';
         });
-        return Promise.all(scannable.map(function (g) {
-          return MLBAPI.getGameLive(g.gamePk, { fields: FEED_FIELDS })
-            .catch(function () { return null; });
-        })).then(function (feeds) {
-          return { games: games, scannable: scannable, feeds: feeds };
-        });
+        return fetchFeeds(scannable.map(function (g) { return g.gamePk; }))
+          .then(function (feeds) {
+            return { games: games, scannable: scannable, feeds: feeds };
+          });
       })
       .then(function (result) {
         if (request !== latestScan || dateAtScan !== currentDate) return;
@@ -302,7 +376,8 @@
         });
         renderAll();
         setStatus('Error scanning schedule: ' + err.message);
-        scheduleNextScan([]);
+        // Retry soon, but not in a tight loop against a failing API.
+        scheduleNextScan([{ status: { abstractGameState: 'Live' } }], 15000);
       })
       .then(function () { scanning = false; });
   }
@@ -330,7 +405,7 @@
       var snap = Reviews.snapshotPlays(feed);
       var prev = (log.snapshots && log.snapshots[gamePk]) || null;
       if (prev) {
-        var diff = Reviews.diffSnapshots(prev, snap);
+        var diff = Reviews.diffSnapshots(prev, snap, new Date().toISOString());
         collected = collected.concat(diff.changes);
         irregularities = irregularities.concat(diff.irregularities);
       }
@@ -380,6 +455,7 @@
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
     if (alertable.length || riskNow.length) {
       chime();
+      lastAlertAt = Date.now();
       if (riskNow.length) {
         notify('Runs at risk', riskNow.map(function (r) {
           return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
@@ -449,10 +525,27 @@
     return String(a.id || '').localeCompare(String(b.id || ''));
   }
 
+  /**
+   * "Last alert" status. Deliberately outside #feed-stats: that region is read
+   * as label+number stat boxes, and a sentence there is misread as a count.
+   */
+  function renderAlertStatus() {
+    var el = document.getElementById('alert-status');
+    if (!el) return;
+    if (!lastAlertAt) {
+      el.innerHTML = '';
+      return;
+    }
+    el.innerHTML = '<div class="alert-health" role="status">🔔 Last alert ' +
+      UI.esc(UI.formatTime(new Date(lastAlertAt).toISOString())) +
+      (soundOn ? '' : ' · sound is off') + '</div>';
+  }
+
   function renderAll() {
     renderStats();
     renderTabs();
     renderScoringLog();
+    renderAlertStatus();
     renderActiveStrip();
     renderBanner();
     renderFeed();
@@ -714,7 +807,11 @@
           ? UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr)
           : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
           '<span class="muted"> · ' + UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' +
-          UI.esc(e.label || '') + '</span></div>' +
+          UI.esc(e.label || '') + '</span>' +
+          (e.timestamp && eventTime ? '<span class="evt-time nowrap">🕒 ' +
+            UI.esc(new Date(e.timestamp).toLocaleTimeString(undefined, {
+              hour: 'numeric', minute: '2-digit', second: '2-digit',
+            })) + '</span>' : '') + '</div>' +
         '<div>' + (e.runsAtRisk > 0
           ? '<span class="pill pill-risk">⚠️ ' + e.runsAtRisk + ' run(s) at risk</span> ' : '') +
           '<span class="pill ' + (e.inProgress ? 'pill-review' : 'pill-final') + '">' +
@@ -733,14 +830,25 @@
     '</article>';
   }
 
+  var lastFeedSignature = '';
+
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
     var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
+    // Scoped to the tab: an empty tab writes its own signature so that
+    // switching back to a populated tab is never skipped.
+    var signature = currentTab + '::' + rows.map(function (r) {
+      return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' + (r.runsAtRisk || 0);
+    }).join(';');
     if (!rows.length) {
+      if (lastFeedSignature === signature) return;
+      lastFeedSignature = signature;
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;
     }
+    if (signature === lastFeedSignature) return; // nothing changed: leave the DOM and the scroll alone
+    lastFeedSignature = signature;
     el.innerHTML = rows.map(entryHtml).join('');
   }
 
@@ -773,6 +881,17 @@
     today: today,
     pickDate: pickDate,
     chime: chime,
+    // Read-only diagnostics used by the verifiers when a render assertion
+    // fails: which tab is selected, what the log holds, what is on screen.
+    _debug: function () {
+      return {
+        tab: currentTab,
+        scoringLogTab: scoringLogTab,
+        categories: (log.entries || []).map(function (e) { return e.category; }),
+        irregularities: Object.keys(log.irregularities || {}),
+        rendered: document.querySelectorAll('#feed-list .feed-card').length,
+      };
+    },
   };
   document.addEventListener('DOMContentLoaded', init);
 })(window);
