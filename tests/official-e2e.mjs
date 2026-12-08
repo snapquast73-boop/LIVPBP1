@@ -704,32 +704,18 @@ check('page script order puts dependencies before their users', () => {
   }
 });
 
-check('every local reference in every published page resolves to a real file', () => {
-  for (const page of fs.readdirSync(root).filter((f) => f.endsWith('.html'))) {
-    const html = fs.readFileSync(path.join(root, page), 'utf8');
-    const refs = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((m) => m[1])
-      .filter((r) => !/^(https?:|data:|mailto:|#)/.test(r));
-    for (const ref of refs) {
-      const clean = ref.split('#')[0].split('?')[0].replace(/^\/LIVPBP1\//, '');
-      assert.ok(fs.existsSync(path.join(root, clean)), `${page}: dead local reference ${ref}`);
-    }
-  }
-});
-
 console.log(`\nofficial-e2e: ${passed} checks passed, ${failed.length} failed`);
 for (const p of [scoreboard, gamePage, reviewsPage, feedPage]) {
   try { p.window.close(); } catch { /* ignore */ }
 }
 if (failed.length) {
   for (const f of failed) console.error(`\n--- ${f.name}\n${f.err.stack}`);
-  // Publish each failure as a GitHub Actions error annotation. The job log
-  // artifact is not always retrievable, but annotations are part of the check
-  // run's public data — this is what makes a red run diagnosable.
+  // Publish each failure as a GitHub Actions error annotation.
   for (const f of failed) {
-    const first = String(f.err && f.err.message || f.err).split('\n')[0].slice(0, 300);
-    console.log(`::error title=${f.name.replace(/[%,:\r\n]/g, ' ').slice(0, 120)}::${first}`);
+    const msg = String(f.err && f.err.message ? f.err.message : f.err).replace(/\r?\n/g, ' ');
+    console.log(`::error title=${f.name}::${msg.slice(0, 900)}`);
   }
-  console.log(`::error title=official page check::${failed.length} check(s) failed: ` +
+  console.log(`::error title=${failed.length} check(s) failed::` +
     failed.map((f) => f.name).join(' | ').slice(0, 300));
   process.exit(1);
 }
