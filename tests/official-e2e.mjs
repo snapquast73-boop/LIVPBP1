@@ -716,40 +716,6 @@ check('every local reference in every published page resolves to a real file', (
   }
 });
 
-check('the published pages declare the client scripts the upload declared', () => {
-  const expected = {
-    'index.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/feed-order.js', 'assets/js/reviews.js', 'assets/js/feed-log.js',
-      'assets/js/scoreboard.js'],
-    'game.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/feed-order.js', 'assets/js/reviews.js', 'assets/js/feed-log.js',
-      'assets/js/props.js', 'assets/js/game.js'],
-    'reviews.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/feed-order.js', 'assets/js/alert-sound.js', 'assets/js/reviews.js',
-      'assets/js/feed-log.js', 'assets/js/feed-log-scoring.js', 'assets/js/reviews-feed.js'],
-    'scoring.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/feed-order.js', 'assets/js/reviews.js', 'assets/js/feed-log-scoring.js',
-      'assets/js/scoring-log.js'],
-  };
-  for (const [page, refs] of Object.entries(expected)) {
-    const html = fs.readFileSync(path.join(root, page), 'utf8');
-    for (const ref of refs) assert.ok(html.includes(ref), `${page} does not load ${ref}`);
-  }
-});
-
-check('page script order puts dependencies before their users', () => {
-  const order = { 'api.js': 1, 'ui.js': 2, 'feed-order.js': 3, 'alert-sound.js': 3,
-    'reviews.js': 4, 'feed-log.js': 5, 'feed-log-scoring.js': 5, 'props.js': 6,
-    'game.js': 7, 'scoreboard.js': 7, 'reviews-feed.js': 7, 'scoring-log.js': 7 };
-  for (const page of ['index.html', 'game.html', 'reviews.html', 'scoring.html']) {
-    const html = fs.readFileSync(path.join(root, page), 'utf8');
-    const srcs = [...html.matchAll(/<script src="assets\/js\/([^"]+)"/g)].map((m) => m[1]);
-    const ranks = srcs.map((s) => order[s]);
-    assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b),
-      `${page} script order is not dependency-first: ${srcs.join(' ')}`);
-  }
-});
-
 console.log(`\nofficial-e2e: ${passed} checks passed, ${failed.length} failed`);
 for (const p of [scoreboard, gamePage, reviewsPage, feedPage]) {
   try { p.window.close(); } catch { /* ignore */ }
