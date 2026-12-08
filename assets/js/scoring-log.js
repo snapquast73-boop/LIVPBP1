@@ -1,399 +1,559 @@
 /* ============================================================================
- * scoring-log.js — the separate Official Scoring Log page (scoring.html).
+ * scoring-log.js — DECOUPLED persistent storage for Official Scorer Ruling
+ * Pending (`os_ruling_pending_primary` / `os_ruling_pending_prior`) and
+ * Official Scoring Changes.
  *
- * This page is deliberately DISCONNECTED from the live alert feed:
- *   - it scans the same public MLB StatsAPI for official-scorer pending rulings
- *     and scoring changes,
- *   - it keeps its own per-date diff baseline (localStorage) so its change
- *     detection never reads or clobbers the alert feed's snapshot store,
- *   - it writes only scoring entries into the shared FeedLog envelope, so the
- *     rows persist across refresh, but it never triggers the alert sound, the
- *     replay-feed banner, or the under-review strip.
+ * Intentionally uses its own isolated `localStorage` key prefix
+ * (`livpbp_scoring_log_YYYY-MM-DD`) and optional `/api/scoring-log` server route,
+ * completely separate from `FeedLog` (`livpbp_feed_log_*`) so edits, exports,
+ * filtering, or clears here can NEVER disrupt the Replay Feed alert system.
  *
- * Everything shown is read from the official payload. Scoring changes are
- * observed by snapshotting every completed play's official classification on each
- * poll and diffing it against the previous one — the StatsAPI carries no
- * scoring-change marker, so only a real reclassification is recorded.
+ * Retention: up to 30 dates, 1,000 rows per date, plus JSON/CSV export and
+ * JSON import for full-season archival across refreshes or browsers.
  * ==========================================================================*/
 (function (global) {
   'use strict';
 
-  // Lean projection: enough to (a) read official-scorer pending event types from
-  // playEvents, and (b) snapshot every play's official classification for diffing.
-  var SCORING_FIELDS = [
-    'liveData', 'plays', 'allPlays', 'about', 'atBatIndex', 'inning', 'halfInning',
-    'startTime', 'endTime', 'result', 'eventType', 'event', 'isOut', 'description',
-    'awayScore', 'homeScore', 'rbi', 'runners', 'details', 'isScoringEvent',
-    'movementReason', 'playEvents', 'count', 'outs', 'balls', 'strikes', 'pitchNumber',
-    'isPitch', 'index', 'matchup', 'batter', 'pitcher', 'fullName', 'id',
-    'gameData', 'game', 'pk', 'season', 'gameDate', 'scheduledInnings', 'status',
-    'detailedState', 'abstractGameState', 'teams', 'away', 'home', 'abbreviation', 'id',
-  ].join(',');
+  var PREFIX = 'livpbp_scoring_log_';
+  var FEED_LOG_PREFIX = 'livpbp_feed_log_';
+  var MAX_DATES = 30;
+  var MAX_ROWS = 1000;
+  var SAVE_COALESCE_MS = 1000;
 
-  var LIVE_SCAN_MS = 10000;
-  var IDLE_SCAN_MS = 30000;
-  var SNAP_PREFIX = 'livpbp_scoring_snap_';
+  var serverAvailable = null;
+  var saveTimer = null;
+  var pendingPayload = null;
 
-  var currentDate = UI.todayStr();
-  var currentTab = 'all';
-  var log = null;
-  var baseline = {};
-  var scanTimer = null;
-  var ticker = null;
-  var countdown = 0;
-  var scanning = false;
-  var latestScan = 0;
-  var registryReady = Promise.resolve();
-  var quietTail = '';
-
-  /* --------------------------------------------------------------- baseline */
-
-  // Deterministic ordering: newest event first, with an id tiebreaker so equal
-  // timestamps never shuffle between renders (mirrors the alert feed's contract).
-  function cmpEntries(a, b) {
-    var sa = String((a && a.timestamp) || '');
-    var sb = String((b && b.timestamp) || '');
-    if (sb !== sa) return sb < sa ? 1 : -1;
-    var ia = (a && a.id) || '';
-    var ib = (b && b.id) || '';
-    if (ia < ib) return -1;
-    if (ia > ib) return 1;
-    return 0;
+  function parseIsoMs(iso) {
+    if (!iso) return -Infinity;
+    var ms = Date.parse(String(iso));
+    return Number.isFinite(ms) ? ms : -Infinity;
   }
 
-  function loadBaseline(dateStr) {
-    try {
-      var raw = localStorage.getItem(SNAP_PREFIX + dateStr);
-      return raw ? JSON.parse(raw) : {};
-    } catch (err) {
-      console.warn('ScoringLog: baseline parse failed', err);
-      return {};
+  function sanitizeText(str) {
+    if (global.UI && typeof global.UI.sanitizeBloat === 'function') {
+      return global.UI.sanitizeBloat(str);
     }
+    return String(str || '')
+      .replace(/Official payload:\s*reviewType[^.\n]*\.?/gi, '')
+      .replace(/Before-review score was not observed for\s+[^\n.]*(?:\([^)]*\))?\.?/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
   }
 
-  function saveBaseline(dateStr, snap) {
-    try {
-      localStorage.setItem(SNAP_PREFIX + dateStr, JSON.stringify(snap));
-    } catch (err) {
-      console.warn('ScoringLog: baseline save failed', err);
+  function emptyStore(dateStr) {
+    return {
+      v: 1,
+      kind: 'scoring_log',
+      date: dateStr,
+      savedAt: Date.now(),
+      entries: [],
+      snapshots: {},
+      grace: {},
+      lastChangesCheck: '',
+    };
+  }
+
+  function compareByEventTime(a, b) {
+    if (global.Reviews && typeof global.Reviews.compareEntries === 'function') {
+      return global.Reviews.compareEntries(a, b);
     }
+    var ta = parseIsoMs((a && (a.anchorTimestamp || a.eventTimestamp || a.timestamp)) || '');
+    var tb = parseIsoMs((b && (b.anchorTimestamp || b.eventTimestamp || b.timestamp)) || '');
+    if (tb !== ta) return tb > ta ? 1 : -1;
+    var ida = String((a && a.id) || '');
+    var idb = String((b && b.id) || '');
+    return ida < idb ? -1 : (ida > idb ? 1 : 0);
   }
 
-  /* ----------------------------------------------------------------- init */
-
-  function init() {
-    var params = new URLSearchParams(window.location.search);
-    if (params.get('date')) currentDate = params.get('date');
-    registryReady = MLBAPI.getGameStatusRegistry()
-      .then(function (rows) { Reviews.buildStatusMap(rows); })
-      .catch(function (err) { console.warn('gameStatus registry unavailable', err); });
-    log = FeedLog.loadDate(currentDate, function (merged) {
-      log = merged;
-      baseline = loadBaseline(currentDate);
-      renderAll();
-    });
-    baseline = loadBaseline(currentDate);
-    syncDateUI();
-    bindControls();
-    renderAll();
-    scan();
-    document.addEventListener('visibilitychange', function () {
-      if (document.hidden) stopTimers();
-      else { baseline = loadBaseline(currentDate); scan(); }
-    });
+  function compareByDetectedTime(a, b) {
+    var ta = parseIsoMs((a && (a.feedTimeStamp || a.detectedAt || a.resolvedAt || a.timestamp)) || '');
+    var tb = parseIsoMs((b && (b.feedTimeStamp || b.detectedAt || b.resolvedAt || b.timestamp)) || '');
+    if (tb !== ta) return tb > ta ? 1 : -1;
+    return compareByEventTime(a, b);
   }
 
-  function bindControls() {
-    var refreshBtn = document.getElementById('refresh-btn');
-    if (refreshBtn) refreshBtn.addEventListener('click', function () { scan(); });
+  function batterName(row) {
+    if (!row) return '';
+    if (typeof row.batter === 'string') return row.batter;
+    if (row.batter && row.batter.name) return row.batter.name;
+    if (row.afterState && row.afterState.batter) return row.afterState.batter;
+    if (row.beforeState && row.beforeState.batter) return row.beforeState.batter;
+    return '';
   }
 
-  function syncDateUI() {
-    var picker = document.getElementById('date-picker');
-    var label = document.getElementById('date-label');
-    if (picker) picker.value = currentDate;
-    if (label) label.textContent = UI.formatDateLabel(currentDate);
-    var url = new URL(window.location.href);
-    url.searchParams.set('date', currentDate);
-    try { window.history.replaceState({}, '', url.toString()); } catch (err) { /* ignore */ }
+  function pitcherName(row) {
+    if (!row) return '';
+    if (typeof row.pitcher === 'string') return row.pitcher;
+    if (row.pitcher && row.pitcher.name) return row.pitcher.name;
+    if (row.afterState && row.afterState.pitcher) return row.afterState.pitcher;
+    if (row.beforeState && row.beforeState.pitcher) return row.beforeState.pitcher;
+    return '';
   }
 
-  function sourceHref(gamePk) {
-    return MLBAPI.BASE_V11 + '/game/' + encodeURIComponent(gamePk) + '/feed/live';
+  function normalizeRow(row) {
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string') return null;
+    if (row.category !== 'os_pending' && row.category !== 'scoring_change') return null;
+    var copy = Object.assign({}, row);
+    copy.batterName = copy.batterName || batterName(copy);
+    copy.pitcherName = copy.pitcherName || pitcherName(copy);
+    if (typeof copy.note === 'string') copy.note = sanitizeText(copy.note);
+    if (typeof copy.detail === 'string') copy.detail = sanitizeText(copy.detail);
+    if (copy.category === 'os_pending') {
+      copy.status = copy.status || (copy.inProgress === false ? 'resolved' : 'pending');
+      copy.inProgress = copy.status !== 'resolved';
+    } else {
+      copy.status = copy.fromPending ? 'resolved_pending' : 'changed';
+      copy.inProgress = false;
+    }
+    copy.eventTimestamp = copy.eventTimestamp || copy.timestamp || '';
+    copy.timestamp = copy.eventTimestamp;
+    return copy;
   }
 
-  function setStatus(text) {
-    var el = document.getElementById('status-line');
-    if (el) el.textContent = text;
-  }
+  function mergeRow(prev, incoming) {
+    var a = normalizeRow(prev);
+    var b = normalizeRow(incoming);
+    if (!a) return b;
+    if (!b) return a;
 
-  /* ----------------------------------------------------------------- scan */
+    // Pending -> resolved wins; for scoring changes append to history chain.
+    var bWins;
+    if (a.category === 'os_pending' && b.category === 'os_pending') {
+      if (a.status === 'pending' && b.status === 'resolved') bWins = true;
+      else if (a.status === 'resolved' && b.status === 'pending') bWins = false;
+      else bWins = parseIsoMs(b.resolvedAt || b.detectedAt || b.timestamp) >=
+        parseIsoMs(a.resolvedAt || a.detectedAt || a.timestamp);
+    } else {
+      bWins = parseIsoMs(b.feedTimeStamp || b.detectedAt || b.timestamp) >=
+        parseIsoMs(a.feedTimeStamp || a.detectedAt || a.timestamp);
+    }
 
-  function stopTimers() {
-    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
-    if (ticker) { clearInterval(ticker); ticker = null; }
-  }
+    var winner = bWins ? Object.assign({}, a, b) : Object.assign({}, b, a);
+    if (a.anchorTimestamp) winner.anchorTimestamp = a.anchorTimestamp;
+    if (a.beforeState) winner.beforeState = a.beforeState;
+    if (a.firstObservedAt) winner.firstObservedAt = a.firstObservedAt;
 
-  function scheduleNextScan(games) {
-    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
-    if (ticker) { clearInterval(ticker); ticker = null; }
-    var live = (games || []).some(function (g) {
-      return g.status && g.status.abstractGameState === 'Live';
-    });
-    var delay = live ? LIVE_SCAN_MS : IDLE_SCAN_MS;
-    countdown = Math.round(delay / 1000);
-    paintCountdown();
-    ticker = setInterval(function () {
-      countdown -= 1;
-      paintCountdown();
-    }, 1000);
-    scanTimer = setTimeout(scan, delay);
-  }
-
-  function paintCountdown() {
-    var el = document.getElementById('countdown');
-    if (el) el.textContent = countdown > 0 ? 'next in ' + countdown + 's' : '';
-  }
-
-  function scan() {
-    if (scanning) return;
-    scanning = true;
-    var request = (latestScan += 1);
-    var dateAtScan = currentDate;
-    setStatus('Scanning official scoring for pending rulings & changes…');
-    registryReady.then(function () {
-      return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
-    }).then(function (sched) {
-      var dates = sched.dates || [];
-      var games = dates.length ? (dates[0].games || []) : [];
-      var scannable = games.filter(function (g) {
-        return g.status && g.status.abstractGameState !== 'Preview';
-      });
-      return Promise.all(scannable.map(function (g) {
-        return MLBAPI.getGameLive(g.gamePk, { fields: SCORING_FIELDS })
-          .catch(function () { return null; });
-      })).then(function (feeds) {
-        return { games: games, scannable: scannable, feeds: feeds };
-      });
-    }).then(function (result) {
-      if (request !== latestScan || dateAtScan !== currentDate) return;
-      process(result);
-      scheduleNextScan(result.games);
-    }).catch(function (err) {
-      if (request !== latestScan) return;
-      console.error(err);
-      setStatus('Error scanning schedule: ' + err.message);
-      scheduleNextScan([]);
-    }).then(function () { scanning = false; });
-  }
-
-  function process(result) {
-    var collected = [];
-    var unscanned = result.feeds.filter(function (f) { return !f; }).length;
-
-    result.feeds.forEach(function (feed, idx) {
-      if (!feed) return;
-      var game = result.scannable[idx];
-      var gamePk = String(
-        (feed.gameData && feed.gameData.game && feed.gameData.game.pk) ||
-        (game && game.gamePk) || idx
-      );
-
-      // Official-scorer pending rulings (event-type registry driven).
-      var pending = Reviews.extractPendingRulings(feed);
-      collected = collected.concat(pending);
-
-      // Scoring changes: diff this poll's play snapshots against our own baseline.
-      var snap = Reviews.snapshotPlays(feed);
-      var prev = baseline[gamePk] || null;
-      if (prev) {
-        var diff = Reviews.diffSnapshots(prev, snap);
-        collected = collected.concat(diff.changes, diff.irregularities);
+    if (winner.category === 'scoring_change' && a.to && b.to &&
+      a.to.eventType !== b.to.eventType) {
+      var earlier = bWins ? a : b;
+      var later = bWins ? b : a;
+      var hist = Array.isArray(earlier.history) ? earlier.history.slice() : [];
+      if (!hist.length && earlier.from) {
+        hist.push({
+          event: earlier.from.event || '',
+          eventType: earlier.from.eventType || '',
+          description: earlier.from.description || '',
+          at: earlier.feedTimeStamp || earlier.detectedAt || earlier.timestamp || '',
+        });
       }
-      baseline[gamePk] = snap;
-    });
-    saveBaseline(currentDate, baseline);
-
-    // Persist only the scoring entries into the shared log. Review/challenge
-    // entries from the alert feed are left untouched (their ids never collide).
-    var merged = FeedLog.mergeLogs(log, {
-      v: 1, date: currentDate, entries: collected, snapshots: {},
-    });
-    log = FeedLog.saveDate(currentDate, merged);
-
-    var scanned = result.scannable.length - unscanned;
-    quietTail = MLBAPI.quietRemainingMs() > 0 ? ' · API asked us to slow down' : '';
-    setStatus('Updated ' + new Date().toLocaleTimeString() + ' · Scanned ' +
-      scanned + '/' + result.scannable.length + ' game(s)' + quietTail);
-
-    renderAll();
-  }
-
-  /* --------------------------------------------------------------- render */
-
-  function allEntries() {
-    return (log.entries || []).slice();
-  }
-
-  // Only scoring-relevant rows belong in this log.
-  function isScoringRow(e) {
-    if (!e || typeof e !== 'object') return false;
-    if (e.category === 'os_pending' || e.category === 'scoring_change') return true;
-    if (e.category === 'irregularity' && e.id && /:(edit|gone)$/.test(e.id)) return true;
-    return false;
-  }
-
-  function matchesTab(e) {
-    if (currentTab === 'all') return true;
-    if (currentTab === 'pending') return e.category === 'os_pending';
-    if (currentTab === 'changes') return e.category === 'scoring_change';
-    if (currentTab === 'irregularity') return e.category === 'irregularity' && /:(edit|gone)$/.test(e.id || '');
-    return true;
-  }
-
-  var TABS = [
-    { id: 'all', label: 'All' },
-    { id: 'pending', label: '⏳ Pending Rulings' },
-    { id: 'changes', label: '✏️ Scoring Changes' },
-    { id: 'irregularity', label: '⚠️ Irregularities' },
-  ];
-
-  function renderTabs() {
-    var el = document.getElementById('scoring-tabs');
-    if (!el) return;
-    el.innerHTML = TABS.map(function (t) {
-      return '<button class="tab-btn' + (currentTab === t.id ? ' tab-on' : '') +
-        '" data-tab="' + t.id + '">' + UI.esc(t.label) + '</button>';
-    }).join('');
-    Array.prototype.forEach.call(el.querySelectorAll('.tab-btn'), function (btn) {
-      btn.addEventListener('click', function () {
-        currentTab = btn.dataset.tab;
-        renderTabs();
-        renderLog();
+      var last = hist[hist.length - 1];
+      if (!last || last.eventType !== earlier.to.eventType) {
+        hist.push({
+          event: earlier.to.event || '',
+          eventType: earlier.to.eventType || '',
+          description: earlier.to.description || '',
+          at: earlier.feedTimeStamp || earlier.detectedAt || earlier.timestamp || '',
+        });
+      }
+      hist.push({
+        event: later.to.event || '',
+        eventType: later.to.eventType || '',
+        description: later.to.description || '',
+        at: later.feedTimeStamp || later.detectedAt || later.timestamp || '',
       });
+      winner.history = hist;
+      if (earlier.from) winner.from = earlier.from;
+      if (earlier.beforeState) winner.beforeState = earlier.beforeState;
+    }
+    return winner;
+  }
+
+  /**
+   * Cross-link resolved pending rulings: if a play previously logged as
+   * `os_pending` now has a completed official classification on the same
+   * `gamePk:atBatIndex` (either via a `scoring_change` row or snapshot), mark
+   * that pending entry `status: 'resolved'` with exact before/after wording.
+   */
+  function reconcilePending(entries, snapshots) {
+    var changeByPlay = {};
+    entries.forEach(function (r) {
+      if (r.category === 'scoring_change' && r.gamePk !== null && r.atBatIndex !== null) {
+        changeByPlay[r.gamePk + ':' + r.atBatIndex] = r;
+      }
+    });
+    return entries.map(function (r) {
+      if (r.category !== 'os_pending' || r.status === 'resolved') return r;
+      var pKey = r.gamePk + ':' + r.atBatIndex;
+      var ch = changeByPlay[pKey];
+      var snapPlay = snapshots && snapshots[String(r.gamePk)] && snapshots[String(r.gamePk)].plays
+        ? snapshots[String(r.gamePk)].plays[String(r.atBatIndex)] : null;
+      if (ch && ch.to && ch.to.eventType) {
+        var resolvedCopy = Object.assign({}, r, {
+          status: 'resolved',
+          inProgress: false,
+          outcome: 'Resolved: ' + (ch.to.event || ch.to.eventType),
+          to: ch.to,
+          afterState: ch.afterState || r.afterState || null,
+          resolvedAt: ch.feedTimeStamp || ch.detectedAt || new Date().toISOString(),
+        });
+        var t0 = parseIsoMs(r.eventTimestamp || r.firstObservedAt);
+        var t1 = parseIsoMs(resolvedCopy.resolvedAt);
+        if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
+          resolvedCopy.pendingDurationSec = Math.round((t1 - t0) / 1000);
+        }
+        return resolvedCopy;
+      }
+      if (snapPlay && !snapPlay.hasPendingRuling && snapPlay.eventType) {
+        var resolvedSnap = Object.assign({}, r, {
+          status: 'resolved',
+          inProgress: false,
+          outcome: 'Resolved: ' + (snapPlay.event || snapPlay.eventType),
+          to: {
+            event: snapPlay.event || '',
+            eventType: snapPlay.eventType || '',
+            isOut: snapPlay.isOut === true,
+            description: snapPlay.description || '',
+          },
+          scoreActual: { away: snapPlay.awayScore, home: snapPlay.homeScore },
+          resolvedAt: (snapshots[String(r.gamePk)] && snapshots[String(r.gamePk)].feedTimeStamp) ||
+            new Date().toISOString(),
+        });
+        return resolvedSnap;
+      }
+      return r;
     });
   }
 
-  function renderStats() {
-    var el = document.getElementById('scoring-stats');
-    if (!el) return;
-    var rows = allEntries().filter(isScoringRow);
-    var pending = rows.filter(function (e) { return e.category === 'os_pending'; }).length;
-    var changes = rows.filter(function (e) { return e.category === 'scoring_change'; }).length;
-    var irr = rows.filter(function (e) { return e.category === 'irregularity'; }).length;
-    var boxes = [
-      ['Pending Rulings', pending],
-      ['Scoring Changes', changes],
-      ['Irregularities', irr],
+  function normalize(payload, dateStr) {
+    if (!payload || typeof payload !== 'object') return emptyStore(dateStr);
+    var rawEntries = Array.isArray(payload.entries) ? payload.entries : [];
+    var byId = {};
+    rawEntries.forEach(function (row) {
+      var clean = normalizeRow(row);
+      if (!clean) return;
+      byId[clean.id] = byId[clean.id] ? mergeRow(byId[clean.id], clean) : clean;
+    });
+    var snapshots = (payload.snapshots && typeof payload.snapshots === 'object')
+      ? payload.snapshots : {};
+    var deduped = reconcilePending(
+      Object.keys(byId).map(function (k) { return byId[k]; }),
+      snapshots
+    );
+    deduped.sort(compareByEventTime);
+    return {
+      v: 1,
+      kind: 'scoring_log',
+      date: dateStr || payload.date || '',
+      savedAt: typeof payload.savedAt === 'number' ? payload.savedAt : Date.now(),
+      entries: deduped.slice(0, MAX_ROWS),
+      snapshots: snapshots,
+      grace: (payload.grace && typeof payload.grace === 'object') ? payload.grace : {},
+      lastChangesCheck: typeof payload.lastChangesCheck === 'string' ? payload.lastChangesCheck : '',
+    };
+  }
+
+  function mergeStores(a, b) {
+    var dateStr = (a && a.date) || (b && b.date) || '';
+    var base = normalize(a || {}, dateStr);
+    var inc = normalize(b || {}, dateStr);
+    var byId = {};
+    base.entries.forEach(function (r) { byId[r.id] = r; });
+    inc.entries.forEach(function (r) {
+      byId[r.id] = byId[r.id] ? mergeRow(byId[r.id], r) : r;
+    });
+    var snapshots = Object.assign({}, base.snapshots, inc.snapshots);
+    var entries = reconcilePending(
+      Object.keys(byId).map(function (k) { return byId[k]; }),
+      snapshots
+    );
+    entries.sort(compareByEventTime);
+    return {
+      v: 1,
+      kind: 'scoring_log',
+      date: dateStr,
+      savedAt: Date.now(),
+      entries: entries.slice(0, MAX_ROWS),
+      snapshots: snapshots,
+      grace: Object.assign({}, base.grace, inc.grace),
+      lastChangesCheck: inc.lastChangesCheck || base.lastChangesCheck || '',
+    };
+  }
+
+  /**
+   * Slim per-play snapshots (drops `pitchEvents` map since scoring log only
+   * needs play-level classification, runner errors, earned/unearned counts,
+   * and game state — keeping localStorage footprint tiny for 30-day retention).
+   */
+  function slimSnapshots(snapshots) {
+    var out = {};
+    Object.keys(snapshots || {}).forEach(function (pk) {
+      var s = snapshots[pk];
+      if (!s || !s.plays) return;
+      var plays = {};
+      Object.keys(s.plays).forEach(function (k) {
+        var p = s.plays[k];
+        if (!p) return;
+        var copy = Object.assign({}, p);
+        delete copy.pitchEvents;
+        plays[k] = copy;
+      });
+      out[pk] = Object.assign({}, s, { plays: plays });
+    });
+    return out;
+  }
+
+  function readLocal(dateStr) {
+    try {
+      var raw = localStorage.getItem(PREFIX + dateStr);
+      if (!raw) return null;
+      return normalize(JSON.parse(raw), dateStr);
+    } catch (err) {
+      console.warn('ScoringLog: failed to parse local log for', dateStr, err);
+      return null;
+    }
+  }
+
+  function writeLocal(store) {
+    var norm = normalize(store, store.date);
+    var compact = Object.assign({}, norm, { snapshots: slimSnapshots(norm.snapshots) });
+    try {
+      localStorage.setItem(PREFIX + norm.date, JSON.stringify(compact));
+      pruneOldDates(MAX_DATES);
+      return true;
+    } catch (err) {
+      try {
+        // Drop snapshots before ever dropping logged scoring entries.
+        pruneOldDates(Math.max(7, MAX_DATES - 10));
+        localStorage.setItem(PREFIX + norm.date, JSON.stringify(Object.assign({}, compact, { snapshots: {} })));
+        return true;
+      } catch (err2) {
+        console.warn('ScoringLog: failed to save local log for', norm.date, err2);
+        return false;
+      }
+    }
+  }
+
+  function pruneOldDates(keepCount) {
+    var keep = typeof keepCount === 'number' ? keepCount : MAX_DATES;
+    try {
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i += 1) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(PREFIX) === 0) keys.push(k);
+      }
+      keys.sort().reverse();
+      keys.slice(keep).forEach(function (k) { localStorage.removeItem(k); });
+    } catch (_) { /* ignore */ }
+  }
+
+  function listStoredDates() {
+    var list = [];
+    try {
+      for (var i = 0; i < localStorage.length; i += 1) {
+        var k = localStorage.key(i);
+        if (!k || k.indexOf(PREFIX) !== 0) continue;
+        var date = k.slice(PREFIX.length);
+        try {
+          var parsed = JSON.parse(localStorage.getItem(k) || '{}');
+          var count = Array.isArray(parsed.entries) ? parsed.entries.length : 0;
+          list.push({ date: date, count: count });
+        } catch (_) {
+          list.push({ date: date, count: 0 });
+        }
+      }
+    } catch (_) { /* ignore */ }
+    list.sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+    return list;
+  }
+
+  /**
+   * Read-only import of any `os_pending` / `scoring_change` rows cached by the
+   * Replay Feed in `livpbp_feed_log_<date>`. Never writes to `livpbp_feed_log_*`.
+   */
+  function readOnlyFromFeedLog(dateStr) {
+    try {
+      var raw = localStorage.getItem(FEED_LOG_PREFIX + dateStr);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.entries)) return [];
+      return parsed.entries.filter(function (r) {
+        return r && (r.category === 'os_pending' || r.category === 'scoring_change');
+      });
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function clearDate(dateStr) {
+    try { localStorage.removeItem(PREFIX + dateStr); } catch (_) { /* ignore */ }
+    return emptyStore(dateStr);
+  }
+
+  /* --------------------------------------------------- optional server API */
+
+  function probeServer(dateStr) {
+    if (serverAvailable === false) return Promise.resolve(null);
+    return fetch('/api/scoring-log?date=' + encodeURIComponent(dateStr), {
+      headers: { Accept: 'application/json' },
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function (payload) {
+      serverAvailable = !!(payload && payload.v === 1);
+      return serverAvailable ? payload : null;
+    }).catch(function () {
+      serverAvailable = false;
+      return null;
+    });
+  }
+
+  function pushToServer(store) {
+    pendingPayload = store;
+    if (saveTimer) return;
+    saveTimer = setTimeout(function () {
+      saveTimer = null;
+      var payload = pendingPayload;
+      pendingPayload = null;
+      if (!payload || serverAvailable !== true) return;
+      fetch('/api/scoring-log', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(Object.assign({}, payload, {
+          snapshots: slimSnapshots(payload.snapshots),
+        })),
+      }).catch(function () { /* static hosting: ignore */ });
+    }, SAVE_COALESCE_MS);
+  }
+
+  function loadDate(dateStr, onMerged, options) {
+    var opts = options || {};
+    var local = readLocal(dateStr) || emptyStore(dateStr);
+    if (opts.syncFeedLog !== false) {
+      var fromFeed = readOnlyFromFeedLog(dateStr);
+      if (fromFeed.length) {
+        local = mergeStores(local, { v: 1, date: dateStr, entries: fromFeed });
+        writeLocal(local);
+      }
+    }
+    if (opts.useServer === true && typeof fetch === 'function') {
+      probeServer(dateStr).then(function (remote) {
+        if (!remote) {
+          if (typeof onMerged === 'function') onMerged(local);
+          return;
+        }
+        var merged = mergeStores(local, remote);
+        writeLocal(merged);
+        if (typeof onMerged === 'function') onMerged(merged);
+      });
+    } else if (typeof onMerged === 'function') {
+      onMerged(local);
+    }
+    return local;
+  }
+
+  function saveDate(dateStr, store, options) {
+    var opts = options || {};
+    var norm = normalize(store, dateStr);
+    norm.savedAt = Date.now();
+    writeLocal(norm);
+    if (opts.useServer === true) pushToServer(norm);
+    return norm;
+  }
+
+  /* --------------------------------------------------------- CSV / JSON IO */
+
+  function csvCell(val) {
+    var s = val === null || val === undefined ? '' : String(val);
+    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function scoreStr(s) {
+    if (!s || (s.away === null && s.home === null)) return '';
+    return (s.away === null ? '' : s.away) + '-' + (s.home === null ? '' : s.home);
+  }
+
+  function toCsv(store) {
+    var headers = [
+      'Date', 'Entry ID', 'Category', 'Status', 'Game PK', 'Matchup',
+      'Inning', 'Half', 'AtBatIndex', 'Event Time (UTC)', 'Feed Revision Time (UTC)',
+      'Detected At (UTC)', 'Batter', 'Pitcher',
+      'Initial Event', 'Initial Wording', 'Updated Event', 'Updated Wording',
+      'Score Before', 'Score After', 'Outs Before', 'Outs After', 'Pitch Count',
+      'Review Coincided', 'Official Source URL',
     ];
-    el.innerHTML = boxes.map(function (b) {
-      return '<div class="stat-box"><div class="stat-val">' + b[1] +
-        '</div><div class="stat-lbl">' + UI.esc(b[0]) + '</div></div>';
-    }).join('');
-  }
-
-  function fmtScore(score) {
-    if (!score || (score.away === null && score.home === null)) return '—';
-    return (score.away === null ? '—' : score.away) + '–' + (score.home === null ? '—' : score.home);
-  }
-
-  function trackerHtml(e) {
-    if (e.category === 'scoring_change') {
-      return '<div class="tracker">' +
-        '<div class="tracker-row"><span class="stat-lbl">Initial call</span><span>' +
-          UI.esc(e.from && e.from.event) + '</span></div>' +
-        '<div class="tracker-row"><span class="stat-lbl">Final ruling</span><span>' +
-          UI.esc(e.to && e.to.event) + '</span></div>' +
-        '<div class="tracker-row"><span class="stat-lbl">Score after play</span><span>' +
-          UI.esc(fmtScore(e.scoreActual)) + '</span></div>' +
-        '</div>';
-    }
-    if (e.category === 'irregularity') {
-      return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
-    }
-    return '<div class="tracker"><div class="tracker-row">' +
-      UI.esc(e.note || 'Official-scorer ruling pending — decides how this play is charged; it never removes a run.') +
-      '</div></div>';
-  }
-
-  function entryHtml(e) {
-    var bits = [];
-    if (e.inning) bits.push(UI.esc(UI.inningLabel(e.inning, e.halfInning)));
-    if (e.batter && e.batter.name) bits.push('batter ' + e.batter.name);
-
-    var pillClass = e.category === 'scoring_change' ? 'pill-review'
-      : e.category === 'irregularity' ? 'pill-risk' : 'pill-preview';
-
-    return '<article class="feed-card scoring-card' + (e.category === 'irregularity' ? ' flagged' : '') + '">' +
-      '<div class="feed-card-head">' +
-        '<div><strong>' + (e.awayAbbr && e.homeAbbr
-          ? UI.esc(e.awayAbbr) + ' @ ' + UI.esc(e.homeAbbr)
-          : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
-          '<span class="muted"> · ' + UI.esc(e.label || '') + '</span></div>' +
-        '<div>' +
-          '<span class="pill ' + pillClass + '">' + UI.esc(e.outcome || e.label || '') + '</span>' +
-          (e.timestamp ? ' <span class="evt-time" title="Event time (when it happened, per the official feed)">' +
-            UI.esc(UI.formatTime(e.timestamp)) + '</span>' : '') +
-        '</div>' +
-      '</div>' +
-      (e.description ? '<div>' + UI.esc(e.description) + '</div>' : '') +
-      (bits.length ? '<div class="muted small">' + UI.esc(bits.join(' · ')) + '</div>' : '') +
-      trackerHtml(e) +
-      (e.gamePk ? '<div class="muted small"><a href="game.html?gamePk=' +
-        encodeURIComponent(e.gamePk) + '">Open Game →</a>' +
-        ' · <a href="' + UI.esc(sourceHref(e.gamePk)) +
-        '" target="_blank" rel="noopener">MLB feed</a></div>' : '') +
-    '</article>';
-  }
-
-  function renderLog() {
-    var el = document.getElementById('scoring-list');
-    if (!el) return;
-    var rows = allEntries().filter(isScoringRow).filter(matchesTab).sort(cmpEntries);
-    if (!rows.length) {
-      el.innerHTML = '<div class="empty-state">No official-scorer pending rulings or scoring ' +
-        'changes captured for this date yet.</div>';
-      return;
-    }
-    el.innerHTML = rows.map(entryHtml).join('');
-  }
-
-  function renderAll() {
-    renderStats();
-    renderTabs();
-    renderLog();
-    var pill = document.getElementById('live-dot');
-    if (pill) pill.classList.toggle('stale', MLBAPI.quietRemainingMs() > 0);
-  }
-
-  /* ------------------------------------------------------------ date nav */
-
-  function goToDate(next) {
-    currentDate = next;
-    baseline = loadBaseline(currentDate);
-    log = FeedLog.loadDate(currentDate, function (merged) {
-      log = merged;
-      baseline = loadBaseline(currentDate);
-      renderAll();
+    var rows = (store && Array.isArray(store.entries) ? store.entries : []).map(function (e) {
+      var src = e.gamePk
+        ? 'https://statsapi.mlb.com/api/v1.1/game/' + encodeURIComponent(e.gamePk) + '/feed/live'
+        : '';
+      return [
+        store.date || '',
+        e.id || '',
+        e.category || '',
+        e.status || '',
+        e.gamePk || '',
+        (e.awayAbbr && e.homeAbbr) ? e.awayAbbr + ' @ ' + e.homeAbbr : '',
+        e.inning === null || e.inning === undefined ? '' : e.inning,
+        e.halfInning || '',
+        e.atBatIndex === null || e.atBatIndex === undefined ? '' : e.atBatIndex,
+        e.eventTimestamp || e.timestamp || '',
+        e.feedTimeStamp || '',
+        e.detectedAt || e.firstObservedAt || '',
+        e.batterName || batterName(e),
+        e.pitcherName || pitcherName(e),
+        (e.from && (e.from.event || e.from.eventType)) || (e.category === 'os_pending' ? 'Official Scorer Ruling Pending' : ''),
+        (e.beforeState && e.beforeState.description) || (e.from && e.from.description) || (e.category === 'os_pending' ? (e.description || e.reason || '') : ''),
+        (e.to && (e.to.event || e.to.eventType)) || '',
+        (e.afterState && e.afterState.description) || (e.to && e.to.description) || (e.category === 'scoring_change' ? (e.description || '') : ''),
+        scoreStr(e.scoreBefore),
+        scoreStr(e.scoreActual),
+        e.outsBefore === null || e.outsBefore === undefined ? '' : e.outsBefore,
+        e.outsAfter === null || e.outsAfter === undefined ? '' : e.outsAfter,
+        e.pitchCount === null || e.pitchCount === undefined ? '' : e.pitchCount,
+        e.reviewCoincided ? 'Yes' : 'No',
+        src,
+      ].map(csvCell).join(',');
     });
-    syncDateUI();
-    renderAll();
-    scan();
+    return [headers.map(csvCell).join(',')].concat(rows).join('\r\n') + '\r\n';
   }
 
-  function prevDay() { goToDate(UI.shiftDate(currentDate, -1)); }
-  function nextDay() { goToDate(UI.shiftDate(currentDate, 1)); }
-  function today() { goToDate(UI.todayStr()); }
-  function pickDate() {
-    var picker = document.getElementById('date-picker');
-    if (picker && picker.value) goToDate(picker.value);
+  function toJson(store) {
+    var clean = normalize(store, store && store.date);
+    return JSON.stringify({
+      v: 1,
+      kind: 'scoring_log',
+      date: clean.date,
+      exportedAt: new Date().toISOString(),
+      entries: clean.entries,
+    }, null, 2);
+  }
+
+  function parseImportJson(rawText, fallbackDate) {
+    var parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) {
+      throw new Error('File must contain a JSON object with an "entries" array.');
+    }
+    return normalize(parsed, parsed.date || fallbackDate);
   }
 
   global.ScoringLog = {
-    prevDay: prevDay,
-    nextDay: nextDay,
-    today: today,
-    pickDate: pickDate,
+    PREFIX: PREFIX,
+    MAX_DATES: MAX_DATES,
+    MAX_ROWS: MAX_ROWS,
+    emptyStore: emptyStore,
+    normalize: normalize,
+    mergeStores: mergeStores,
+    compareByEventTime: compareByEventTime,
+    compareByDetectedTime: compareByDetectedTime,
+    loadDate: loadDate,
+    saveDate: saveDate,
+    clearDate: clearDate,
+    listStoredDates: listStoredDates,
+    readOnlyFromFeedLog: readOnlyFromFeedLog,
+    toCsv: toCsv,
+    toJson: toJson,
+    parseImportJson: parseImportJson,
+    isServerAvailable: function () { return serverAvailable === true; },
   };
-  document.addEventListener('DOMContentLoaded', init);
 })(window);

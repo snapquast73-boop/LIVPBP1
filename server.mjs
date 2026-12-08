@@ -18,9 +18,10 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_DIR = __dirname;
-const DATA_DIR = path.join(REPO_DIR, 'data');
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(REPO_DIR, 'data');
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8000;
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || '0.0.0.0';
+const MAX_BODY_BYTES = 50 * 1024 * 1024;
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -65,12 +66,80 @@ function getLogFilePath(dateStr) {
   return path.join(DATA_DIR, `feed-log-${dateStr}.json`);
 }
 
-/** Scoring-log files live under data/scoring/, apart from the alert log. */
 function getScoringLogFilePath(dateStr) {
   if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
-  const dir = path.join(DATA_DIR, 'scoring');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, `scoring-log-${dateStr}.json`);
+  return path.join(DATA_DIR, `scoring-log-${dateStr}.json`);
+}
+
+function readScoringLogFromDisk(dateStr) {
+  const filePath = getScoringLogFilePath(dateStr);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    console.warn(`[server] failed to read scoring log for ${dateStr}:`, err);
+    return null;
+  }
+}
+
+function mergeScoringLogPayloads(existing, incoming, dateStr) {
+  const now = Date.now();
+  const baseEntries = (existing && Array.isArray(existing.entries)) ? existing.entries : [];
+  const incEntries = (incoming && Array.isArray(incoming.entries)) ? incoming.entries : [];
+  const byId = new Map();
+  baseEntries.forEach((e) => {
+    if (e && typeof e.id === 'string' && (e.category === 'os_pending' || e.category === 'scoring_change')) {
+      byId.set(e.id, e);
+    }
+  });
+  incEntries.forEach((e) => {
+    if (!e || typeof e.id !== 'string' || (e.category !== 'os_pending' && e.category !== 'scoring_change')) return;
+    const prev = byId.get(e.id);
+    if (!prev) {
+      byId.set(e.id, e);
+      return;
+    }
+    const merged = { ...prev, ...e };
+    if (prev.anchorTimestamp) merged.anchorTimestamp = prev.anchorTimestamp;
+    if (prev.beforeState) merged.beforeState = prev.beforeState;
+    if (Array.isArray(prev.history) && (!Array.isArray(e.history) || e.history.length < prev.history.length)) {
+      merged.history = prev.history;
+    }
+    byId.set(e.id, merged);
+  });
+  const entries = [...byId.values()].sort((a, b) => {
+    const ta = Date.parse(a.anchorTimestamp || a.eventTimestamp || a.timestamp || '') || -Infinity;
+    const tb = Date.parse(b.anchorTimestamp || b.eventTimestamp || b.timestamp || '') || -Infinity;
+    if (tb !== ta) return tb > ta ? 1 : -1;
+    return String(a.id).localeCompare(String(b.id));
+  }).slice(0, 1000);
+  return {
+    v: 1,
+    kind: 'scoring_log',
+    date: dateStr,
+    savedAt: now,
+    entries,
+    snapshots: { ...((existing && existing.snapshots) || {}), ...((incoming && incoming.snapshots) || {}) },
+    grace: { ...((existing && existing.grace) || {}), ...((incoming && incoming.grace) || {}) },
+    lastChangesCheck: (incoming && incoming.lastChangesCheck) || (existing && existing.lastChangesCheck) || '',
+  };
+}
+
+function writeScoringLogToDisk(dateStr, payload) {
+  const filePath = getScoringLogFilePath(dateStr);
+  if (!filePath) return null;
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    const existing = readScoringLogFromDisk(dateStr);
+    const merged = mergeScoringLogPayloads(existing, payload, dateStr);
+    const tmp = `${filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(merged), 'utf8');
+    fs.renameSync(tmp, filePath);
+    return merged;
+  } catch (err) {
+    console.error(`[server] failed to write scoring log for ${dateStr}:`, err);
+    return null;
+  }
 }
 
 function readLogFromDisk(dateStr) {
@@ -99,19 +168,25 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
       entries: Array.isArray(incoming.entries) ? incoming.entries : [],
       order: Array.isArray(incoming.order) ? incoming.order : [],
       snapshots: (incoming.snapshots && typeof incoming.snapshots === 'object') ? incoming.snapshots : {},
+      gameStates: (incoming.gameStates && typeof incoming.gameStates === 'object') ? incoming.gameStates : {},
       irregularities: (incoming.irregularities && typeof incoming.irregularities === 'object') ? incoming.irregularities : {},
       grace: (incoming.grace && typeof incoming.grace === 'object') ? incoming.grace : {},
       settled: Array.isArray(incoming.settled) ? incoming.settled : [],
     };
   }
 
-  // Merge entries by key: gamePk:review.id
+  // Merge entries by key: supports both flat feed-log.js rows (`entry.id`)
+  // and legacy nested `{ gamePk, review: { id } }` rows.
   const entryMap = new Map();
   const orderList = [];
 
   function makeKey(entry) {
-    if (!entry || !entry.review) return null;
-    return `${entry.gamePk}:${entry.review.id || entry.review.atBatIndex || ''}`;
+    if (!entry || typeof entry !== 'object') return null;
+    if (entry.review && typeof entry.review === 'object') {
+      return `${entry.gamePk}:${entry.review.id || entry.review.atBatIndex || ''}`;
+    }
+    if (typeof entry.id === 'string' && entry.id) return entry.id;
+    return null;
   }
 
   (Array.isArray(existing.entries) ? existing.entries : []).forEach((e) => {
@@ -128,8 +203,8 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
     if (!prev) {
       entryMap.set(k, e);
       if (!orderList.includes(k)) orderList.push(k);
-    } else {
-      // Merge: prefer most complete / latest seen
+    } else if (e.review && prev.review) {
+      // Legacy nested entry shape
       const mergedEntry = {
         gamePk: e.gamePk || prev.gamePk,
         review: { ...prev.review, ...e.review },
@@ -137,22 +212,30 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
         lastSeen: Math.max(prev.lastSeen || 0, e.lastSeen || 0, now),
         matchupLabel: e.matchupLabel || prev.matchupLabel || null,
       };
-      // For scoring change: preserve longer history if present
-      if (prev.review && prev.review.history && (!e.review.history || e.review.history.length < prev.review.history.length)) {
+      if (prev.review.history && (!e.review.history || e.review.history.length < prev.review.history.length)) {
         mergedEntry.review.history = prev.review.history;
       }
       entryMap.set(k, mergedEntry);
+    } else {
+      // Flat feed-log.js row shape: preserve immutable anchor & live beforeState
+      const resolvedIncoming = prev.inProgress === true && e.inProgress === false;
+      const keepPrev = prev.inProgress === false && e.inProgress === true;
+      const mergedEntry = keepPrev ? { ...e, ...prev } : { ...prev, ...e };
+      if (!resolvedIncoming && prev.anchorTimestamp && prev.timestampSource !== 'game') {
+        mergedEntry.anchorTimestamp = prev.anchorTimestamp;
+      } else if (prev.anchorTimestamp) {
+        mergedEntry.anchorTimestamp = prev.anchorTimestamp;
+      }
+      if (prev.beforeState && prev.beforeState.observedLive) {
+        mergedEntry.beforeState = prev.beforeState;
+      } else if (prev.beforeState && !mergedEntry.beforeState) {
+        mergedEntry.beforeState = prev.beforeState;
+      }
+      if (Array.isArray(prev.history) && (!Array.isArray(e.history) || e.history.length < prev.history.length)) {
+        mergedEntry.history = prev.history;
+      }
+      entryMap.set(k, mergedEntry);
     }
-  });
-
-  // Keep every entry's event time explicit: a persisted row that predates the
-  // event-time fields is carried as 'reported' (the instant it was first
-  // stored), never silently treated as an official play time.
-  entryMap.forEach((entry, key) => {
-    if (!entry || entry.timestampBasis) return;
-    entry.timestampBasis = 'reported';
-    if (!Number.isFinite(Number(entry.firstSeen))) entry.firstSeen = now;
-    entryMap.set(key, entry);
   });
 
   // Merge snapshots (per gamePk -> atBatIndex)
@@ -166,17 +249,25 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
     });
   }
 
-  // Merge irregularities (per gamePk -> notes array)
+  // Merge live game states (per gamePk)
+  const mergedGameStates = { ...(existing.gameStates || {}), ...(incoming.gameStates || {}) };
+
+  // Merge irregularities: supports both legacy array-per-gamePk and
+  // feed-log.js object-per-id shapes without throwing TypeError.
   const mergedIrregularities = { ...(existing.irregularities || {}) };
   if (incoming.irregularities && typeof incoming.irregularities === 'object') {
-    Object.keys(incoming.irregularities).forEach((gamePk) => {
-      const prevNotes = mergedIrregularities[gamePk] || [];
-      const newNotes = incoming.irregularities[gamePk] || [];
-      const combined = [...prevNotes];
-      newNotes.forEach((n) => {
-        if (typeof n === 'string' && !combined.includes(n)) combined.push(n);
-      });
-      mergedIrregularities[gamePk] = combined.slice(-30);
+    Object.keys(incoming.irregularities).forEach((key) => {
+      const prevVal = mergedIrregularities[key];
+      const newVal = incoming.irregularities[key];
+      if (Array.isArray(newVal) || Array.isArray(prevVal)) {
+        const combined = Array.isArray(prevVal) ? [...prevVal] : [];
+        (Array.isArray(newVal) ? newVal : []).forEach((n) => {
+          if (typeof n === 'string' && !combined.includes(n)) combined.push(n);
+        });
+        mergedIrregularities[key] = combined.slice(-30);
+      } else if (newVal && typeof newVal === 'object') {
+        mergedIrregularities[key] = newVal;
+      }
     });
   }
 
@@ -189,32 +280,14 @@ function mergeFeedLogPayloads(existing, incoming, dateStr) {
     ...(Array.isArray(incoming.settled) ? incoming.settled : []),
   ]);
 
-  const ordered = orderList.map((k) => entryMap.get(k)).filter(Boolean);
-  // Same rule as the client: newest event first (official play clock when the
-  // row has one, otherwise the instant the row was reported).
-  const timeOf = (row) => {
-    const official = Date.parse(row.eventStart || row.eventEnd || '');
-    if (Number.isFinite(official)) return official;
-    if (row.timestampBasis === 'reported') {
-      const t = Date.parse(row.timestamp || '');
-      if (Number.isFinite(t)) return t;
-    }
-    return -Infinity;
-  };
-  ordered.sort((x, y) => {
-    const tx = timeOf(x);
-    const ty = timeOf(y);
-    if (tx !== ty) return ty - tx;
-    return String(x.id).localeCompare(String(y.id));
-  });
-
   return {
     v: 1,
     date: dateStr,
     savedAt: now,
-    entries: ordered,
+    entries: orderList.map((k) => entryMap.get(k)).filter(Boolean),
     order: orderList,
     snapshots: mergedSnapshots,
+    gameStates: mergedGameStates,
     irregularities: mergedIrregularities,
     grace: mergedGrace,
     settled: [...settledSet],
@@ -284,85 +357,6 @@ function writeLogToDisk(dateStr, payload) {
     return merged;
   } catch (err) {
     console.error(`[server] failed to write feed log for ${dateStr}:`, err);
-    return false;
-  }
-}
-
-/** Read the scoring log for one date (its own directory, own files). */
-function readScoringLogFromDisk(dateStr) {
-  const filePath = getScoringLogFilePath(dateStr);
-  if (!filePath || !fs.existsSync(filePath)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch (err) {
-    console.warn(`[server] failed to read scoring log for ${dateStr}:`, err);
-    return null;
-  }
-}
-
-/**
- * Merge and persist the scoring log. Merged by row id:
- *   - earliest firstSeen wins (when the page first saw the row);
- *   - the event's own timestamp is kept unless the new copy has an official
- *     one and the stored copy does not;
- *   - rows are ordered newest event first, exactly like the client.
- */
-function mergeScoringLogPayloads(existing, incoming, dateStr) {
-  const rowsById = new Map();
-  const mergeRow = (prev, next) => {
-    if (!prev) return { ...next };
-    const merged = { ...prev, ...next };
-    const a = Number(prev.firstSeen);
-    const b = Number(next.firstSeen);
-    if (Number.isFinite(a) && (!Number.isFinite(b) || a < b)) merged.firstSeen = a;
-    const prevOfficial = prev.timestampBasis === 'official' || !!(prev.eventStart || prev.eventEnd);
-    const nextOfficial = next.timestampBasis === 'official' || !!(next.eventStart || next.eventEnd);
-    if (prevOfficial && !nextOfficial && prev.timestamp) merged.timestamp = prev.timestamp;
-    return merged;
-  };
-  const source = [
-    ...((existing && Array.isArray(existing.rows)) ? existing.rows : []),
-    ...(Array.isArray(incoming.rows) ? incoming.rows : []),
-  ];
-  source.forEach((row) => {
-    if (!row || typeof row !== 'object' || typeof row.id !== 'string') return;
-    rowsById.set(row.id, mergeRow(rowsById.get(row.id), row));
-  });
-  const timeOf = (row) => {
-    const official = Date.parse(row.eventStart || row.eventEnd || '');
-    if (Number.isFinite(official)) return official;
-    if (row.timestampBasis === 'reported') {
-      const reported = Date.parse(row.timestamp || '');
-      if (Number.isFinite(reported)) return reported;
-    }
-    return -Infinity;
-  };
-  const rows = [...rowsById.values()].sort((x, y) => {
-    const tx = timeOf(x);
-    const ty = timeOf(y);
-    if (tx !== ty) return ty - tx;
-    const gx = Number(x.atBatIndex);
-    const gy = Number(y.atBatIndex);
-    if (String(x.gamePk) === String(y.gamePk) && Number.isFinite(gx) && Number.isFinite(gy) && gx !== gy) {
-      return gy - gx;
-    }
-    return String(x.id).localeCompare(String(y.id));
-  }).slice(0, 2000);
-  return { v: 1, date: dateStr, savedAt: Date.now(), rows };
-}
-
-function writeScoringLogToDisk(dateStr, payload) {
-  const filePath = getScoringLogFilePath(dateStr);
-  if (!filePath) return false;
-  try {
-    const existing = readScoringLogFromDisk(dateStr);
-    const merged = mergeScoringLogPayloads(existing, payload, dateStr);
-    const tempPath = `${filePath}.tmp.${Date.now()}`;
-    fs.writeFileSync(tempPath, JSON.stringify(merged, null, 2), 'utf8');
-    fs.renameSync(tempPath, filePath);
-    return merged;
-  } catch (err) {
-    console.error(`[server] failed to write scoring log for ${dateStr}:`, err);
     return false;
   }
 }
@@ -503,44 +497,57 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  /* --- Official Scoring log (separate store, separate files) --------------
-   * The scoring log is deliberately NOT part of the replay feed's files: a
-   * write here can never rewrite, trim or reorder the alert log. Rows are
-   * merged by id, keeping the earliest firstSeen and the event's own time.
-   */
-  if ((pathname === '/api/feed-log/scoring' || pathname === '/api/log/scoring') && req.method === 'GET') {
+  // --- Isolated Scoring Log API (decoupled from /api/feed-log alerts) ---
+  if ((pathname === '/api/scoring-log' || pathname === '/api/feed-log/scoring') && req.method === 'GET') {
     const dateStr = reqUrl.searchParams.get('date');
     if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-      sendError(res, 400, 'date query parameter in YYYY-MM-DD format is required');
+      sendError(res, 400, 'Missing or invalid ?date=YYYY-MM-DD');
       return;
     }
-    const log = readScoringLogFromDisk(dateStr);
-    sendJSON(res, 200, log || { v: 1, date: dateStr, savedAt: Date.now(), rows: [] });
+    const existing = readScoringLogFromDisk(dateStr);
+    sendJSON(res, 200, existing || {
+      v: 1,
+      kind: 'scoring_log',
+      date: dateStr,
+      savedAt: null,
+      entries: [],
+      snapshots: {},
+      grace: {},
+      lastChangesCheck: '',
+    });
     return;
   }
 
-  if ((pathname === '/api/feed-log/scoring' || pathname === '/api/log/scoring') && req.method === 'POST') {
+  if ((pathname === '/api/scoring-log' || pathname === '/api/feed-log/scoring') && req.method === 'POST') {
     let body = '';
-    req.setEncoding('utf8');
+    let size = 0;
+    let aborted = false;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 20 * 1024 * 1024) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Payload too large' }));
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        aborted = true;
+        sendError(res, 413, 'Payload too large');
         req.destroy();
+        return;
       }
+      body += chunk.toString('utf8');
     });
     req.on('end', () => {
+      if (aborted) return;
       try {
         const payload = JSON.parse(body);
-        if (!payload || typeof payload !== 'object' || payload.v !== 1 ||
-          !payload.date || !/^\d{4}-\d{2}-\d{2}$/.test(payload.date)) {
-          sendError(res, 400, 'Invalid payload: must be object with v: 1 and valid date (YYYY-MM-DD)');
+        if (!payload || payload.v !== 1 || !payload.date || !/^\d{4}-\d{2}-\d{2}$/.test(payload.date)) {
+          sendError(res, 400, 'Invalid scoring-log payload (expected { v: 1, date: "YYYY-MM-DD", entries: [...] })');
           return;
         }
         const saved = writeScoringLogToDisk(payload.date, payload);
         if (saved) {
-          sendJSON(res, 200, { ok: true, date: payload.date, savedAt: saved.savedAt, rowsCount: saved.rows.length });
+          sendJSON(res, 200, {
+            ok: true,
+            date: payload.date,
+            savedAt: saved.savedAt,
+            entriesCount: saved.entries.length,
+          });
         } else {
           sendError(res, 500, 'Failed to save scoring log to disk');
         }
@@ -561,6 +568,8 @@ const server = http.createServer((req, res) => {
   if (safePath === '/' || safePath === '') safePath = '/index.html';
   if (safePath === '/reviews') safePath = '/reviews.html';
   if (safePath === '/game') safePath = '/game.html';
+  if (safePath === '/scoring') safePath = '/scoring.html';
+  if (safePath === '/flagged') safePath = '/flagged.html';
 
   const filePath = path.join(REPO_DIR, safePath);
 

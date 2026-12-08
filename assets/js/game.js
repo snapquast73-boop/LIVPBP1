@@ -13,16 +13,20 @@
 (function (global) {
   'use strict';
 
-  var LIVE_POLL_MS = 3000;
+  var LIVE_POLL_MS = 2000;
+  var REVIEW_POLL_MS = 1500;
   var IDLE_POLL_MS = 30000;
   var FINAL_POLL_MS = 30000;
 
   var gamePk = null;
   var timer = null;
+  var pollTimer = null;
   var countdown = 0;
   var lastSignature = '';
   var lastFeed = null;
   var lastReviews = [];
+  var prevSnapshot = null;
+  var capturedBeforeById = {};
   var started = false;
   var latestRequest = 0;
   var registryReady = Promise.resolve();
@@ -78,19 +82,21 @@
 
   function stopTimer() {
     if (timer) { clearInterval(timer); timer = null; }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   }
 
   function startTimer(delayMs) {
     stopTimer();
-    countdown = Math.round(delayMs / 1000);
+    if (document.hidden) return;
+    countdown = Math.max(1, Math.round(delayMs / 1000));
     paintCountdown();
     timer = setInterval(function () {
-      countdown -= 1;
+      countdown = Math.max(0, countdown - 1);
       paintCountdown();
-      if (countdown <= 0) {
-        countdown = Math.round(delayMs / 1000);
-      }
     }, 1000);
+    pollTimer = setTimeout(function () {
+      if (!document.hidden) loadGame();
+    }, delayMs);
   }
 
   function paintCountdown() {
@@ -103,10 +109,13 @@
     var plays = (feed.liveData && feed.liveData.plays) || {};
     var current = plays.currentPlay || {};
     return [
+      (feed.metaData && feed.metaData.timeStamp) || '',
+      (feed.gameData && feed.gameData.status && feed.gameData.status.statusCode) || '',
       (feed.gameData && feed.gameData.status && feed.gameData.status.detailedState) || '',
       ls.currentInning, ls.inningHalf, ls.outs,
       (ls.teams && ls.teams.away && ls.teams.away.runs), (ls.teams && ls.teams.home && ls.teams.home.runs),
       (current.count && current.count.balls), (current.count && current.count.strikes),
+      (current.playEvents || []).length,
       (plays.allPlays || []).length,
       (current.about && current.about.atBatIndex),
       lastReviews.map(function (r) { return r.id + ':' + r.inProgress + ':' + r.isOverturned; }).join(','),
@@ -114,9 +123,11 @@
   }
 
   function pollDelay(feed) {
-    var state = (feed && feed.gameData && feed.gameData.status &&
-      feed.gameData.status.abstractGameState) || 'Preview';
-    if (state === 'Live') return LIVE_POLL_MS;
+    var status = (feed && feed.gameData && feed.gameData.status) || {};
+    var state = status.abstractGameState || 'Preview';
+    var hasActive = lastReviews.some(function (r) { return r.inProgress; }) ||
+      Reviews.isReviewStatus(status);
+    if (state === 'Live') return hasActive ? REVIEW_POLL_MS : LIVE_POLL_MS;
     if (state === 'Final') return FINAL_POLL_MS;
     return IDLE_POLL_MS;
   }
@@ -138,7 +149,12 @@
         }
         var status = document.getElementById('status-line');
         if (status) {
-          status.textContent = 'Updated ' + new Date().toLocaleTimeString() +
+          var rtt = (typeof MLBAPI.lastLatencyMs === 'function' && MLBAPI.lastLatencyMs()) || null;
+          var stamp = (typeof UI.formatTimeSeconds === 'function')
+            ? UI.formatTimeSeconds(new Date().toISOString())
+            : new Date().toLocaleTimeString();
+          status.textContent = 'Updated ' + stamp +
+            (rtt !== null ? ' (' + rtt + ' ms)' : '') +
             (MLBAPI.quietRemainingMs() > 0 ? ' · API asked us to slow down' : '');
         }
         startTimer(pollDelay(feed));
@@ -428,10 +444,15 @@
           UI.esc(r.outcome) + '</span>';
       }).join(' ');
       var pitches = (play.playEvents || []).filter(function (e) { return e.isPitch; }).length;
+      var playTime = about.endTime || about.startTime || '';
+      var timeTag = (playTime && typeof UI.formatTimeTag === 'function')
+        ? ' ' + UI.formatTimeTag(playTime, 'event-time muted small', 'Official MLB play time')
+        : '';
       return '<div class="play-item">' +
         '<div class="play-head">' +
           '<span>' + UI.esc(UI.inningLabel(about.inning, about.halfInning)) + ' · ' +
             UI.esc(res.event || '') + (pitches ? ' · ' + pitches + ' pitch' + (pitches === 1 ? '' : 'es') : '') +
+            timeTag +
           '</span>' +
           '<span>' + UI.esc(val(res.awayScore) + '–' + val(res.homeScore)) + '</span>' +
         '</div>' +
@@ -517,7 +538,15 @@
   /* ---------------------------------------------------------------- reviews */
 
   function updateReviewState(feed) {
-    lastReviews = Reviews.extractGameReviews(feed);
+    lastReviews = Reviews.extractGameReviews(feed, prevSnapshot);
+    lastReviews.forEach(function (r) {
+      if (r.beforeState && r.beforeState.observedLive && !capturedBeforeById[r.id]) {
+        capturedBeforeById[r.id] = r.beforeState;
+      } else if (capturedBeforeById[r.id] && !(r.beforeState && r.beforeState.observedLive)) {
+        r.beforeState = capturedBeforeById[r.id];
+      }
+    });
+    prevSnapshot = Reviews.snapshotPlays(feed);
     var badge = document.getElementById('reviews-tab-count');
     if (badge) {
       badge.textContent = String(lastReviews.length);
@@ -540,9 +569,23 @@
   function scoreTracker(entry) {
     var actual = entry.scoreActual || {};
     var possible = entry.possibleAfter;
-    // The current snapshot cannot prove that the pre-review score was observed
-    // before the ruling; omit it rather than imply a live-captured baseline.
+    // Only show prior state when actually captured live on an earlier poll;
+    // never fabricate a pre-review baseline from a single historical snapshot.
     var rows = [];
+    if (entry.beforeState && entry.beforeState.observedLive) {
+      var bs = entry.beforeState;
+      var parts = [];
+      if (bs.score && typeof bs.score.away === 'number' && typeof bs.score.home === 'number') {
+        parts.push(bs.score.away + '–' + bs.score.home);
+      }
+      if (bs.count) parts.push('count ' + Reviews.formatCountShort(bs.count));
+      if (typeof bs.outs === 'number') parts.push(bs.outs + ' out' + (bs.outs === 1 ? '' : 's'));
+      if (bs.description) parts.push('“' + bs.description + '”');
+      if (parts.length) {
+        rows.push('<div class="tracker-row tracker-wording"><span class="stat-lbl">Prior call (live)</span><span>' +
+          UI.esc(parts.join(' · ')) + '</span></div>');
+      }
+    }
     if (possible) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(possible.away + '–' + possible.home) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');

@@ -28,7 +28,8 @@
       <span class="brand-sub">replay feed · all games</span>
     </div>
     <a class="btn btn-ghost" href="index.html">← Scoreboard</a>
-    <a class="btn btn-ghost" href="scoring.html" title="Official scoring log — pending rulings & scoring changes">📝 Scoring</a>
+    <a class="btn btn-ghost" href="scoring.html" title="Dedicated persistent Official Scoring Pending &amp; Scoring Changes log">📝 Scoring Log</a>
+    <a class="btn btn-ghost" href="flagged.html" title="Unverified items and data irregularities">Flagged</a>
     <div class="date-nav">
       <button class="btn btn-ghost" onclick="ReplayFeed.prevDay()" title="Previous day">←</button>
       <input type="date" id="date-picker" onchange="ReplayFeed.pickDate()" aria-label="Game date">
@@ -37,11 +38,17 @@
     </div>
     <div id="date-label" class="date-label"></div>
     <div class="feed-controls">
-      <button id="sound-toggle-btn" class="btn btn-ghost" title="Toggle and test a gentle three-second raindrop alert for new replay, challenge, boundary and ABS events — switching it on plays the sound once as a preview">🔇 Sound Off</button>
-      <button id="sound-test-btn" class="btn btn-ghost" title="Play the three-second alert sound now">🔔 Test Sound</button>
+      <button id="sound-toggle-btn" class="btn btn-ghost" aria-pressed="false" title="Toggle a gentle ~3-second raindrop chime for replay, challenge, boundary and ABS alert events">🔇 Sound Off</button>
+      <button id="sound-test-btn" class="btn btn-ghost" title="Play a ~3-second preview of the raindrop alert chime">🔔 Test</button>
       <button id="notify-toggle-btn" class="btn btn-ghost" title="Toggle desktop notifications for run-at-risk reviews — a popup the moment an active review could take a run off the scoreboard">⚪ Run Alerts Off</button>
+      <select id="poll-rate-select" class="poll-select" aria-label="Live poll interval" title="Live polling cadence (paused when tab is hidden; HTTP 429 backoff takes precedence)">
+        <option value="2000" selected>2s live</option>
+        <option value="5000">5s live</option>
+        <option value="10000">10s (wait)</option>
+      </select>
       <button id="refresh-btn" class="btn">Refresh</button>
       <span class="countdown" id="countdown" title="Seconds until the next poll"></span>
+      <span id="sound-feedback" class="sound-feedback" aria-live="polite"></span>
       <div class="live-pill" title="Polling the MLB StatsAPI">
         <span id="live-dot" class="live-dot"></span><span>LIVE</span>
       </div>
@@ -57,11 +64,13 @@
 
     <section id="alert-status" class="alert-status-wrap"></section>
 
+    <section id="live-states-wrap" class="live-states-wrap" aria-label="Live game states"></section>
+
     <section class="scoring-log-panel" aria-labelledby="scoring-log-heading">
       <div class="scoring-log-head">
         <div>
           <h2 id="scoring-log-heading">Official Scoring Log</h2>
-          <p>Observed pending rulings and scoring changes are saved in this browser and kept separate from replay alerts.</p>
+          <p>Observed pending rulings and scoring changes are saved in this browser and kept separate from replay alerts. <a href="scoring.html">Open full 30-day decoupled log &amp; CSV/JSON export →</a></p>
         </div>
         <nav id="scoring-log-tabs" class="tabs" aria-label="Filter official scoring log"></nav>
       </div>
@@ -123,7 +132,7 @@
       scoring baselines and the flagged irregularities before the first scan runs; the log holds
       only observed payload data, and anything malformed in it is dropped with a console warning
       rather than guessed.
-      The Replay Feed targets a five-second scan while games are Live (one schedule request plus feeds for non-preview games); this is client polling, not an MLB delivery-time guarantee, and HTTP 429 backoff takes precedence. Events are ordered by the official play/pitch timestamp when the feed provides one; otherwise time is left blank. The sound toggle plays a gentle three-second preview when enabled; replay/challenge/ABS feed events chime, while the separate scoring log does not.
+      The Replay Feed defaults to a 2-second scan while games are Live (selectable 2s / 5s / 10s, with a 1.5s lean status-code sweep and 1.5s active-review cadence; already-settled Final games are skipped after a 30-minute grace window). This is client polling, not an MLB delivery-time guarantee, and HTTP 429 backoff takes precedence. Events are ordered by the official play timestamp when the feed provides one; otherwise time is left blank. Use the Sound toggle and Test button to preview the gentle ~3-second raindrop chime; replay, challenge, boundary and ABS feed alerts chime, while the separate Official Scoring Log remains quiet so it cannot disrupt alerts.
       <a href="flagged.html">Flagged for Review</a> — indicators, counters and
       reconstruction notes that need a human check.
       Not affiliated with MLB or MLB Advanced Media.

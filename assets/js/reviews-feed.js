@@ -17,57 +17,59 @@
 (function (global) {
   'use strict';
 
-  // Five-second live cadence is an app polling target, not an MLB delivery SLA.
-  // MLB's HTTP 429 quiet window always overrides it.
-  // 4 s while any game is live: the fastest cadence this client asks for. It is
-  // a polling target, not a claim about MLB's own delivery speed; the HTTP 429
-  // quiet window always overrides it. Final games are re-read every 2 min so a
-  // post-game official scoring change is still seen; 30 s is the idle pace.
-  var LIVE_SCAN_MS = 4000;
-  var FINAL_SCAN_MS = 120000;
-  var MAX_IN_FLIGHT = 4;
-  var IDLE_SCAN_MS = 30000;
+  // Client polling targets (not an MLB upstream delivery SLA).
+  // HTTP 429 quiet backoff always takes precedence; hidden tabs stop polling.
+  var DEFAULT_LIVE_MS = 2000;
+  var ACTIVE_REVIEW_MS = 1500;
+  var STATUS_SWEEP_MS = 1500;
+  var FINAL_GRACE_MS = 30 * 60 * 1000;
+  var IDLE_SCAN_MS = 60000;
   var SOUND_COOLDOWN_MS = 2500;
 
-  // NOTE: the `fields` projection is leaf-name based. Naming `reviewDetails` alone
-  // returns `"reviewDetails": {}` — the object arrives empty and every row collapses
-  // to "Replay Review / Unknown". The four leaf names below must stay in the list;
-  // tools/review-test.mjs asserts it, and docs/verification-report.md records the
-  // before/after payloads.
+  // NOTE: the `fields` projection is leaf-name based (deduplicated). Naming
+  // `reviewDetails` alone returns `{}` — its children must stay explicitly
+  // listed (verified 2026-12-07 on game 824027 and asserted by feed-fields-test).
   var FEED_FIELDS = [
-    'liveData', 'plays', 'allPlays', 'reviewDetails', 'reviewType',
-    'challengeTeamId', 'isOverturned', 'inProgress', 'about', 'atBatIndex', 'inning',
-    'halfInning', 'startTime', 'endTime', 'result', 'event', 'eventType', 'description',
-    'awayScore', 'homeScore', 'isOut', 'rbi', 'runners', 'details', 'isScoringEvent',
-    'playIndex',
-    'movementReason', 'matchup', 'batter', 'pitcher', 'fullName', 'id', 'playEvents',
-    'count', 'balls', 'strikes', 'outs', 'pitchNumber', 'isPitch', 'gameData', 'game',
-    'pk', 'season', 'gameDate', 'scheduledInnings', 'status', 'detailedState',
-    'abstractGameState', 'teams', 'away', 'home', 'abbreviation', 'review', 'used',
-    'remaining', 'absChallenges', 'usedSuccessful', 'usedFailed', 'linescore',
-    // StatsAPI `fields` keeps only the keys it is given, at every depth:
-    // `reviewDetails` alone comes back as `{}`. Its children, the pitch-event
-    // position (`playEvents[].index`) and the team names used by the challenger
-    // fallback must be listed explicitly. Verified 2026-11-20:
-    // https://statsapi.mlb.com/api/v1.1/game/824027/feed/live?fields=liveData,plays,allPlays,about,atBatIndex,reviewDetails
-    'isOverturned', 'inProgress', 'reviewType', 'challengeTeamId', 'index',
-    'teamName', 'clubName', 'shortName', 'name',
+    'gamePk', 'metaData', 'wait', 'timeStamp',
+    'gameData', 'game', 'pk', 'season', 'gameDate', 'scheduledInnings',
+    'datetime', 'dateTime', 'officialDate',
+    'status', 'detailedState', 'abstractGameState', 'codedGameState', 'statusCode', 'reason',
+    'teams', 'away', 'home', 'abbreviation', 'teamName', 'clubName', 'shortName', 'name', 'id',
+    'review', 'used', 'remaining', 'absChallenges', 'usedSuccessful', 'usedFailed',
+    'liveData', 'linescore', 'currentInning', 'inningHalf', 'runs',
+    'offense', 'defense', 'first', 'second', 'third',
+    'plays', 'allPlays', 'reviewDetails', 'reviewType', 'challengeTeamId',
+    'isOverturned', 'inProgress', 'about', 'atBatIndex', 'inning', 'halfInning',
+    'startTime', 'endTime', 'isComplete', 'playEndTime',
+    'result', 'event', 'eventType', 'description', 'awayScore', 'homeScore', 'isOut', 'rbi',
+    'runners', 'details', 'runner', 'isScoringEvent', 'playIndex', 'movementReason',
+    'earned', 'teamUnearned',
+    'matchup', 'batter', 'pitcher', 'fullName', 'postOnFirst', 'postOnSecond', 'postOnThird',
+    'playEvents', 'index', 'count', 'balls', 'strikes', 'outs', 'pitchNumber', 'isPitch',
   ].join(',');
 
   var currentDate = UI.todayStr();
   var currentTab = 'all';
   var log = null;
-  var snapshot = {};
   var scanTimer = null;
+  var sweepTimer = null;
   var ticker = null;
   var countdown = 0;
   var scoringLogTab = 'all';
   var scanning = false;
   var latestScan = 0;
+  var baselineReady = false;
+  var lastStatusCodes = {};
+  var liveStates = {};
+  var pollIntervalMs = (function () {
+    var saved = Number(localStorage.getItem('livpbp_poll_ms'));
+    return (saved === 2000 || saved === 5000 || saved === 10000) ? saved : DEFAULT_LIVE_MS;
+  })();
   var soundOn = localStorage.getItem('livpbp_sound') === '1';
   var notifyOn = localStorage.getItem('livpbp_notify') === '1';
   var lastChimeAt = 0;
   var lastAlertAt = 0;
+  var lastFeedSignature = '';
   var seenEntries = {};
   var audioCtx = null;
   var registryReady = Promise.resolve();
@@ -110,6 +112,7 @@
 
   function stopTimers() {
     if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+    if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
     if (ticker) { clearInterval(ticker); ticker = null; }
   }
 
@@ -139,8 +142,19 @@
     scanHealth = health;
   }
 
-  function MBLAPI_QUIET_TAIL() {
+  function quietTail() {
     return MLBAPI.quietRemainingMs() > 0 ? ' · API asked us to slow down' : '';
+  }
+
+  function showSoundFeedback(msg) {
+    var el = document.getElementById('sound-feedback');
+    if (!el) return;
+    el.textContent = msg;
+    if (msg) {
+      setTimeout(function () {
+        if (el.textContent === msg) el.textContent = '';
+      }, 3200);
+    }
   }
 
   function setStatus(text) {
@@ -157,30 +171,49 @@
 
   function bindControls() {
     var soundBtn = document.getElementById('sound-toggle-btn');
+    var testBtn = document.getElementById('sound-test-btn');
     var notifyBtn = document.getElementById('notify-toggle-btn');
+    var pollSelect = document.getElementById('poll-rate-select');
     var refreshBtn = document.getElementById('refresh-btn');
 
     function paintButtons() {
       if (soundBtn) soundBtn.textContent = soundOn ? '🔊 Sound On' : '🔇 Sound Off';
+      if (soundBtn) soundBtn.classList.toggle('btn-active', soundOn);
       if (notifyBtn) notifyBtn.textContent = notifyOn ? '🔴 Run Alerts On' : '⚪ Run Alerts Off';
+      if (notifyBtn) notifyBtn.classList.toggle('btn-active', notifyOn);
       if (soundBtn) soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
       if (notifyBtn) notifyBtn.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
     }
     paintButtons();
 
-    var testBtn = document.getElementById('sound-test-btn');
-    if (testBtn) {
-      testBtn.addEventListener('click', function () {
-        chime(true); // force a preview, independent of the on/off state
-        setStatus('Alert sound test — this is the sound every new feed event plays.');
-      });
-    }
     if (soundBtn) {
       soundBtn.addEventListener('click', function () {
         soundOn = !soundOn;
         localStorage.setItem('livpbp_sound', soundOn ? '1' : '0');
-        if (soundOn) chime(true); // user gesture: preview and unlock the audio context
+        if (soundOn) {
+          chime(true);
+          showSoundFeedback('Playing chime…');
+        } else {
+          showSoundFeedback('Sound muted');
+        }
         paintButtons();
+      });
+    }
+    if (testBtn) {
+      testBtn.addEventListener('click', function () {
+        var ok = testSound();
+        showSoundFeedback(ok ? 'Playing ~3s raindrop chime…' : 'Audio unavailable');
+      });
+    }
+    if (pollSelect) {
+      pollSelect.value = String(pollIntervalMs);
+      pollSelect.addEventListener('change', function () {
+        var next = Number(pollSelect.value);
+        if (next === 2000 || next === 5000 || next === 10000) {
+          pollIntervalMs = next;
+          localStorage.setItem('livpbp_poll_ms', String(next));
+          scan();
+        }
       });
     }
     if (notifyBtn) {
@@ -194,53 +227,88 @@
         paintButtons();
       });
     }
-    if (refreshBtn) refreshBtn.addEventListener('click', function () { scan(); });
+    if (refreshBtn) refreshBtn.addEventListener('click', function () { scan(true); });
   }
 
   /* ---------------------------------------------------------------- sound */
 
-  /** A soft three-second rain-drop chime made with WebAudio, no audio asset. */
-  function chime(forcePreview) {
-    if (!soundOn) return;
+  /** Pure Web Audio ~3.0s gentle raindrop pentatonic chime (no audio asset). */
+  function playRaindrop(ignoreMute) {
+    if (!ignoreMute && !soundOn) return false;
     var now = Date.now();
-    if (!forcePreview && now - lastChimeAt < SOUND_COOLDOWN_MS) return;
+    if (!ignoreMute && now - lastChimeAt < SOUND_COOLDOWN_MS) return false;
     lastChimeAt = now;
     try {
       var Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
+      if (!Ctx) return false;
       if (!audioCtx) audioCtx = new Ctx();
-      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (audioCtx.state === 'suspended' && audioCtx.resume) audioCtx.resume();
       var ctx = audioCtx;
-      var start = ctx.currentTime;
-      [0, 0.32, 0.68].forEach(function (offset, i) {
+      var start = ctx.currentTime + 0.01;
+      var master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, start);
+      master.gain.linearRampToValueAtTime(0.45, start + 0.05);
+      master.gain.setValueAtTime(0.45, start + 2.15);
+      master.gain.exponentialRampToValueAtTime(0.0001, start + 3.0);
+      master.connect(ctx.destination);
+
+      // Gentle raindrop cascade (D major pentatonic harmonics + bubble bend)
+      var drops = [
+        { t: 0.00, f0: 1174.66, f1: 1244.51, d: 0.65, a: 0.14 },
+        { t: 0.24, f0: 880.00,  f1: 910.00,  d: 0.72, a: 0.13 },
+        { t: 0.50, f0: 1479.98, f1: 1525.00, d: 0.80, a: 0.12 },
+        { t: 0.82, f0: 739.99,  f1: 755.00,  d: 0.90, a: 0.12 },
+        { t: 1.18, f0: 1174.66, f1: 1196.00, d: 0.95, a: 0.11 },
+        { t: 1.56, f0: 1760.00, f1: 1790.00, d: 1.05, a: 0.09 },
+        { t: 1.98, f0: 587.33,  f1: 587.33,  d: 1.00, a: 0.11 },
+      ];
+      drops.forEach(function (d) {
         var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
+        var g = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(1046 - i * 92, start + offset);
-        osc.frequency.exponentialRampToValueAtTime(740 - i * 48, start + offset + 0.3);
-        gain.gain.setValueAtTime(0.0001, start + offset);
-        gain.gain.exponentialRampToValueAtTime(0.045, start + offset + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.85);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(start + offset);
-        osc.stop(start + offset + 0.9);
+        osc.frequency.setValueAtTime(d.f0, start + d.t);
+        osc.frequency.exponentialRampToValueAtTime(d.f1, start + d.t + 0.09);
+        g.gain.setValueAtTime(0.0001, start + d.t);
+        g.gain.exponentialRampToValueAtTime(d.a, start + d.t + 0.018);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + d.t + d.d);
+        osc.connect(g).connect(master);
+        osc.start(start + d.t);
+        osc.stop(start + d.t + d.d + 0.02);
       });
-      [659.25, 880].forEach(function (freq, i) {
-        var osc = ctx.createOscillator();
-        var gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        var at = start + 1.05 + i * 0.25;
-        gain.gain.setValueAtTime(0.0001, at);
-        gain.gain.exponentialRampToValueAtTime(0.055, at + 0.08);
-        gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.75);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(at);
-        osc.stop(at + 1.8);
-      });
+
+      // Soft warm rain shimmer bed (bandpass-filtered noise)
+      if (ctx.createBuffer && ctx.createBufferSource && ctx.createBiquadFilter) {
+        var len = Math.max(1, Math.floor((ctx.sampleRate || 44100) * 2.9));
+        var buf = ctx.createBuffer(1, len, ctx.sampleRate || 44100);
+        var ch = buf.getChannelData(0);
+        for (var i = 0; i < len; i += 1) ch[i] = (Math.random() * 2 - 1) * 0.15;
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        var flt = ctx.createBiquadFilter();
+        flt.type = 'bandpass';
+        flt.frequency.setValueAtTime(1600, start);
+        flt.Q.setValueAtTime(0.7, start);
+        var ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, start);
+        ng.gain.linearRampToValueAtTime(0.035, start + 0.35);
+        ng.gain.exponentialRampToValueAtTime(0.0001, start + 2.9);
+        src.connect(flt).connect(ng).connect(master);
+        src.start(start);
+        src.stop(start + 2.95);
+      }
+      return true;
     } catch (err) {
       console.warn('ReplayFeed: chime unavailable', err);
+      return false;
     }
+  }
+
+  function chime(forcePreview) {
+    return playRaindrop(!!forcePreview);
+  }
+
+  function testSound() {
+    return playRaindrop(true);
   }
 
   function notify(title, body) {
@@ -255,70 +323,45 @@
 
   /* ------------------------------------------------------------------ scan */
 
-  var SCHEDULE_TTL_MS = 12000;
-  var cachedSlate = [];
-  var cachedSlateAt = 0;
-  var cachedSlateDate = '';
-
-  function slateIsFresh() {
-    return cachedSlateDate === currentDate && cachedSlate.length > 0 &&
-      (Date.now() - cachedSlateAt) < SCHEDULE_TTL_MS;
-  }
-
-  /**
-   * Fetch the scanned game feeds inside a small concurrency window: a 15-game
-   * slate neither fires 15 simultaneous requests (which the API may throttle)
-   * nor serialises into one slow round trip per game. Recent round trips are
-   * kept so the status line can report the fastest one.
-   */
-  var feedLatency = [];
-
-  function fetchFeeds(gamePks) {
-    var results = new Array(gamePks.length);
-    var next = 0;
-    function worker() {
-      if (next >= gamePks.length) return Promise.resolve();
-      var i = next;
-      next += 1;
-      var startedAt = Date.now();
-      return MLBAPI.getGameLive(gamePks[i], { fields: FEED_FIELDS, retries: 0, timeout: 8000 })
-        .then(function (feed) {
-          results[i] = feed;
-          feedLatency.push(Date.now() - startedAt);
-          if (feedLatency.length > 40) feedLatency.shift();
-        })
-        .catch(function () { results[i] = null; })
-        .then(worker);
-    }
-    var workers = [];
-    for (var w = 0; w < Math.min(MAX_IN_FLIGHT, gamePks.length); w += 1) workers.push(worker());
-    return Promise.all(workers).then(function () { return results; });
-  }
-
-  function fastestFeedMs() {
-    if (!feedLatency.length) return NaN;
-    return Math.min.apply(null, feedLatency);
+  function startStatusSweep() {
+    if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
+    if (document.hidden || typeof MLBAPI.getScheduleStatuses !== 'function') return;
+    sweepTimer = setInterval(function () {
+      if (document.hidden || scanning || MLBAPI.quietRemainingMs() > 0) return;
+      MLBAPI.getScheduleStatuses(currentDate).then(function (sched) {
+        var dates = (sched && sched.dates) || [];
+        var games = dates.length ? (dates[0].games || []) : [];
+        var reviewEntered = games.some(function (g) {
+          var st = g.status || {};
+          var prev = lastStatusCodes[g.gamePk];
+          lastStatusCodes[g.gamePk] = st.statusCode || '';
+          return prev && prev !== st.statusCode && Reviews.isReviewStatus(st);
+        });
+        if (reviewEntered && !scanning) scan();
+      }).catch(function () { /* sweep fails open */ });
+    }, STATUS_SWEEP_MS);
   }
 
   function scheduleNextScan(games) {
-    if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
-    if (ticker) { clearInterval(ticker); ticker = null; }
+    stopTimers();
+    if (document.hidden) return;
     var live = (games || []).some(function (g) {
       return g.status && g.status.abstractGameState === 'Live';
     });
-    var finished = (games || []).some(function (g) {
-      return g.status && g.status.abstractGameState === 'Final';
+    var inReview = (games || []).some(function (g) {
+      return g.status && Reviews.isReviewStatus(g.status);
+    }) || (log && log.entries || []).some(function (e) {
+      return e.inProgress && e.category !== 'os_pending';
     });
-    // A finished game is still re-read: MLB edits official scoring after the
-    // final out, which is exactly the change the scoring log must capture.
-    var delay = live ? LIVE_SCAN_MS : (finished ? FINAL_SCAN_MS : IDLE_SCAN_MS);
-    countdown = Math.round(delay / 1000);
+    var delay = live ? (inReview ? Math.min(pollIntervalMs, ACTIVE_REVIEW_MS) : pollIntervalMs) : IDLE_SCAN_MS;
+    countdown = Math.max(1, Math.round(delay / 1000));
     paintCountdown();
     ticker = setInterval(function () {
-      countdown -= 1;
+      countdown = Math.max(0, countdown - 1);
       paintCountdown();
     }, 1000);
     scanTimer = setTimeout(scan, delay);
+    if (live) startStatusSweep();
   }
 
   function paintCountdown() {
@@ -326,38 +369,42 @@
     if (el) el.textContent = countdown > 0 ? countdown + 's' : '';
   }
 
-  function scan() {
+  function scan(forceAll) {
     if (scanning) return;
     scanning = true;
     var request = (latestScan += 1);
     var dateAtScan = currentDate;
+    var hadBaseline = baselineReady;
     setStatus('Scanning games for reviews & challenges…');
 
-    // The slate changes state rarely (Preview → Live → Final), so it is cached
-    // for 12 s: between those requests the loop goes straight to the game
-    // feeds, which is where alert latency actually lives.
-    var slate = slateIsFresh()
-      ? Promise.resolve(cachedSlate)
-      : registryReady.then(function () {
-        return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
-      }).then(function (sched) {
+    registryReady.then(function () {
+      return MLBAPI.getSchedule(currentDate, { hydrate: 'team,review,linescore' });
+    })
+      .then(function (sched) {
         var dates = sched.dates || [];
         var games = dates.length ? (dates[0].games || []) : [];
-        cachedSlate = games;
-        cachedSlateAt = Date.now();
-        cachedSlateDate = currentDate;
-        return games;
-      });
-
-    slate
-      .then(function (games) {
-        var scannable = games.filter(function (g) {
-          return g.status && g.status.abstractGameState !== 'Preview';
+        var now = Date.now();
+        var grace = (log && log.grace) || {};
+        games.forEach(function (g) {
+          if (g.status && g.status.statusCode) lastStatusCodes[g.gamePk] = g.status.statusCode;
         });
-        return fetchFeeds(scannable.map(function (g) { return g.gamePk; }))
-          .then(function (feeds) {
-            return { games: games, scannable: scannable, feeds: feeds };
-          });
+        var scannable = games.filter(function (g) {
+          var st = g.status && g.status.abstractGameState;
+          if (!st || st === 'Preview') return false;
+          if (!hadBaseline || forceAll || st === 'Live') return true;
+          var key = 'finalAt:' + g.gamePk;
+          if (!grace[key]) return true;
+          return (now - grace[key]) < FINAL_GRACE_MS;
+        });
+        var fastOpts = hadBaseline
+          ? { fields: FEED_FIELDS, timeoutMs: 8000, retries: 0 }
+          : { fields: FEED_FIELDS };
+        return Promise.all(scannable.map(function (g) {
+          return MLBAPI.getGameLive(g.gamePk, fastOpts)
+            .catch(function () { return null; });
+        })).then(function (feeds) {
+          return { games: games, scannable: scannable, feeds: feeds, isInitial: !hadBaseline };
+        });
       })
       .then(function (result) {
         if (request !== latestScan || dateAtScan !== currentDate) return;
@@ -376,8 +423,7 @@
         });
         renderAll();
         setStatus('Error scanning schedule: ' + err.message);
-        // Retry soon, but not in a tight loop against a failing API.
-        scheduleNextScan([{ status: { abstractGameState: 'Live' } }], 15000);
+        scheduleNextScan([]);
       })
       .then(function () { scanning = false; });
   }
@@ -397,15 +443,28 @@
       var game = result.scannable[idx];
       var gamePk = String((feed.gameData && feed.gameData.game && feed.gameData.game.pk) ||
         (game && game.gamePk) || idx);
-      var reviews = Reviews.extractGameReviews(feed);
+      var prev = (log.snapshots && log.snapshots[gamePk]) || null;
+      var reviews = Reviews.extractGameReviews(feed, prev);
       var pending = Reviews.extractPendingRulings(feed);
       collected = collected.concat(reviews, pending);
 
+      // Capture compact live game state snapshot.
+      if (typeof Reviews.extractGameState === 'function') {
+        var gs = Reviews.extractGameState(feed);
+        if (gs && gs.gamePk) liveStates[String(gs.gamePk)] = gs;
+      }
+
+      // Track first-seen Final time for 30-min post-final grace tiering.
+      log.grace = log.grace || {};
+      var absState = feed.gameData && feed.gameData.status && feed.gameData.status.abstractGameState;
+      if (absState === 'Final' && !log.grace['finalAt:' + gamePk]) {
+        log.grace['finalAt:' + gamePk] = Date.now();
+      }
+
       // Scoring changes: diff against the previous observation.
       var snap = Reviews.snapshotPlays(feed);
-      var prev = (log.snapshots && log.snapshots[gamePk]) || null;
       if (prev) {
-        var diff = Reviews.diffSnapshots(prev, snap, new Date().toISOString());
+        var diff = Reviews.diffSnapshots(prev, snap);
         collected = collected.concat(diff.changes);
         irregularities = irregularities.concat(diff.irregularities);
       }
@@ -454,23 +513,27 @@
     });
     var riskNow = fresh.filter(function (row) { return row.inProgress && row.runsAtRisk > 0; });
     if (alertable.length || riskNow.length) {
-      chime();
       lastAlertAt = Date.now();
-      if (riskNow.length) {
-        notify('Runs at risk', riskNow.map(function (r) {
-          return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
-        }).join('\n'));
+      if (!result.isInitial) {
+        chime();
+        if (riskNow.length) {
+          notify('Runs at risk', riskNow.map(function (r) {
+            return r.awayAbbr + ' @ ' + r.homeAbbr + ' — ' + r.runsAtRisk + ' run(s) at risk';
+          }).join('\n'));
+        }
       }
     }
+    baselineReady = true;
 
     var merged = FeedLog.mergeLogs(log, {
       v: 1,
       date: currentDate,
       entries: collected,
       snapshots: {},
+      gameStates: liveStates,
       irregularities: {},
     });
-    merged.snapshots = snapshotNext;
+    merged.snapshots = Object.assign({}, log.snapshots || {}, snapshotNext);
     irregularities.forEach(function (row) {
       if (row && row.id) merged.irregularities[row.id] = row;
     });
@@ -489,9 +552,14 @@
     });
 
     renderAll();
-    setStatus('Updated ' + new Date().toLocaleTimeString() + ' · Scanned ' +
-      scanned + '/' + result.scannable.length + ' game(s)' +
-      (MBLAPI_QUIET_TAIL()));
+    var stamp = (typeof UI.formatTimeSeconds === 'function')
+      ? UI.formatTimeSeconds(new Date().toISOString())
+      : new Date().toLocaleTimeString();
+    var rtt = (typeof MLBAPI.lastLatencyMs === 'function' && MLBAPI.lastLatencyMs()) || null;
+    setStatus('Updated ' + stamp +
+      (rtt !== null ? ' (' + rtt + ' ms)' : '') +
+      ' · Scanned ' + scanned + '/' + result.scannable.length + ' game(s)' +
+      quietTail());
   }
 
   /* --------------------------------------------------------------- render */
@@ -525,10 +593,44 @@
     return String(a.id || '').localeCompare(String(b.id || ''));
   }
 
-  /**
-   * "Last alert" status. Deliberately outside #feed-stats: that region is read
-   * as label+number stat boxes, and a sentence there is misread as a count.
-   */
+  function renderLiveStates() {
+    var el = document.getElementById('live-states-wrap');
+    if (!el) return;
+    var active = Object.keys(liveStates).map(function (k) { return liveStates[k]; })
+      .filter(function (s) { return s && s.abstractState === 'Live'; })
+      .sort(function (a, b) {
+        if (a.inReview !== b.inReview) return a.inReview ? -1 : 1;
+        return Number(a.gamePk) - Number(b.gamePk);
+      });
+    if (!active.length) { el.innerHTML = ''; return; }
+    el.innerHTML = '<div class="live-states-bar">' +
+      '<div class="muted small" style="margin-bottom:6px;"><strong>Live game states</strong> (' +
+        active.length + ' active · captured each poll for before/after baselines)</div>' +
+      '<div class="live-states-grid">' +
+        active.map(function (s) {
+          var score = (typeof s.awayScore === 'number' ? s.awayScore : '–') + '–' +
+            (typeof s.homeScore === 'number' ? s.homeScore : '–');
+          var cnt = (typeof s.balls === 'number' && typeof s.strikes === 'number')
+            ? s.balls + '-' + s.strikes : '';
+          var outs = typeof s.outs === 'number' ? s.outs + ' out' + (s.outs === 1 ? '' : 's') : '';
+          var inn = s.inning ? UI.inningLabel(s.inning, s.inningHalf) : '';
+          var ts = s.feedTimeStamp && UI.formatTimeSeconds ? UI.formatTimeSeconds(s.feedTimeStamp) : '';
+          return '<a class="live-state-chip' + (s.inReview ? ' in-review' : '') + '" href="game.html?gamePk=' +
+            encodeURIComponent(s.gamePk) + '">' +
+            '<strong>' + UI.esc(s.awayAbbr + ' @ ' + s.homeAbbr) + '</strong> ' +
+            UI.esc(score) +
+            (inn ? ' · ' + UI.esc(inn) : '') +
+            (outs ? ' · ' + UI.esc(outs) : '') +
+            (cnt ? ' · ' + UI.esc(cnt) : '') +
+            (s.inReview ? ' · <span class="risk-text">IN REVIEW</span>' : '') +
+            (s.batter || s.pitcher ? '<div class="muted small">' + UI.esc(s.batter || '') +
+              (s.pitcher ? ' vs ' + UI.esc(s.pitcher) : '') +
+              (ts ? ' · ' + UI.esc(ts) : '') + '</div>' : '') +
+          '</a>';
+        }).join('') +
+      '</div></div>';
+  }
+
   function renderAlertStatus() {
     var el = document.getElementById('alert-status');
     if (!el) return;
@@ -536,16 +638,19 @@
       el.innerHTML = '';
       return;
     }
+    var ts = typeof UI.formatTimeSeconds === 'function'
+      ? UI.formatTimeSeconds(new Date(lastAlertAt).toISOString())
+      : UI.formatTime(new Date(lastAlertAt).toISOString());
     el.innerHTML = '<div class="alert-health" role="status">🔔 Last alert ' +
-      UI.esc(UI.formatTime(new Date(lastAlertAt).toISOString())) +
-      (soundOn ? '' : ' · sound is off') + '</div>';
+      UI.esc(ts) + (soundOn ? '' : ' · sound is off') + '</div>';
   }
 
   function renderAll() {
     renderStats();
+    renderAlertStatus();
+    renderLiveStates();
     renderTabs();
     renderScoringLog();
-    renderAlertStatus();
     renderActiveStrip();
     renderBanner();
     renderFeed();
@@ -772,9 +877,21 @@
     if (e.category === 'irregularity') {
       return '<div class="tracker"><div class="tracker-row">' + UI.esc(e.detail || '') + '</div></div>';
     }
-    // A current snapshot cannot establish that the pre-review score was
-    // captured before the ruling, so omit it rather than imply observation.
+    // Only render prior state when actually captured live on an earlier poll;
+    // never fabricate a pre-review baseline from a single historical snapshot.
     var rows = [];
+    if (e.beforeState && e.beforeState.observedLive) {
+      var bs = e.beforeState;
+      var parts = [];
+      if (bs.score && hasScore(bs.score)) parts.push(fmtScore(bs.score));
+      if (bs.count) parts.push('count ' + Reviews.formatCountShort(bs.count));
+      if (typeof bs.outs === 'number') parts.push(bs.outs + ' out' + (bs.outs === 1 ? '' : 's'));
+      if (bs.description) parts.push('“' + bs.description + '”');
+      if (parts.length) {
+        rows.push('<div class="tracker-row tracker-wording"><span class="stat-lbl">Prior call (live)</span><span>' +
+          UI.esc(parts.join(' · ')) + '</span></div>');
+      }
+    }
     if (e.possibleAfter) {
       rows.push('<div class="tracker-row"><span class="stat-lbl">Possible after</span><span>' +
         UI.esc(fmtScore(e.possibleAfter)) + ' <span class="muted">(if the reviewed run(s) come off)</span></span></div>');
@@ -808,7 +925,7 @@
           : 'Game ' + UI.esc(e.gamePk === undefined || e.gamePk === null ? '?' : e.gamePk)) + '</strong>' +
           '<span class="muted"> · ' + UI.esc(UI.inningLabel(e.inning, e.halfInning)) + ' · ' +
           UI.esc(e.label || '') + '</span>' +
-          (e.timestamp && eventTime ? '<span class="evt-time nowrap">🕒 ' +
+          (e.timestamp && eventTime ? ' <span class="evt-time nowrap">🕒 ' +
             UI.esc(new Date(e.timestamp).toLocaleTimeString(undefined, {
               hour: 'numeric', minute: '2-digit', second: '2-digit',
             })) + '</span>' : '') + '</div>' +
@@ -830,16 +947,13 @@
     '</article>';
   }
 
-  var lastFeedSignature = '';
-
   function renderFeed() {
     var el = document.getElementById('feed-list');
     if (!el) return;
     var rows = allEntries().filter(matchesTab).sort(newestEventFirst);
-    // Scoped to the tab: an empty tab writes its own signature so that
-    // switching back to a populated tab is never skipped.
-    var signature = currentTab + '::' + rows.map(function (r) {
-      return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' + (r.runsAtRisk || 0);
+    var signature = currentDate + '::' + currentTab + '::' + rows.map(function (r) {
+      return r.id + '|' + (r.outcome || '') + '|' + (r.inProgress ? 1 : 0) + '|' +
+        (r.runsAtRisk || 0) + '|' + ((r.beforeState && r.beforeState.observedLive) ? 1 : 0);
     }).join(';');
     if (!rows.length) {
       if (lastFeedSignature === signature) return;
@@ -847,7 +961,7 @@
       el.innerHTML = '<div class="empty-state">No matching review events for this date/filter.</div>';
       return;
     }
-    if (signature === lastFeedSignature) return; // nothing changed: leave the DOM and the scroll alone
+    if (signature === lastFeedSignature) return;
     lastFeedSignature = signature;
     el.innerHTML = rows.map(entryHtml).join('');
   }
@@ -856,6 +970,9 @@
 
   function goToDate(next) {
     currentDate = next;
+    baselineReady = false;
+    liveStates = {};
+    lastStatusCodes = {};
     log = FeedLog.loadDate(currentDate, function (merged) {
       log = merged;
       rebuildSeen();
@@ -864,7 +981,7 @@
     rebuildSeen();
     syncDateUI();
     renderAll();
-    scan();
+    scan(true);
   }
 
   function prevDay() { goToDate(UI.shiftDate(currentDate, -1)); }
@@ -881,8 +998,7 @@
     today: today,
     pickDate: pickDate,
     chime: chime,
-    // Read-only diagnostics used by the verifiers when a render assertion
-    // fails: which tab is selected, what the log holds, what is on screen.
+    testSound: testSound,
     _debug: function () {
       return {
         tab: currentTab,

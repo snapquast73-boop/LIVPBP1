@@ -231,6 +231,135 @@
     return null;
   }
 
+  function feedTimecodeIso(feed) {
+    var raw = feed && feed.metaData && feed.metaData.timeStamp;
+    if (!raw || typeof raw !== 'string') return '';
+    var m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/.exec(raw.trim());
+    if (!m) return '';
+    return m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + ':' + m[5] + ':' + m[6] + 'Z';
+  }
+
+  function runnersFromMatchup(play) {
+    var m = (play && play.matchup) || {};
+    return {
+      first: (m.postOnFirst && m.postOnFirst.fullName) || '',
+      second: (m.postOnSecond && m.postOnSecond.fullName) || '',
+      third: (m.postOnThird && m.postOnThird.fullName) || '',
+    };
+  }
+
+  function formatRunnersShort(r) {
+    if (!r) return 'Bases empty';
+    var bases = [];
+    if (r.first) bases.push('1B: ' + r.first);
+    if (r.second) bases.push('2B: ' + r.second);
+    if (r.third) bases.push('3B: ' + r.third);
+    return bases.length ? bases.join(', ') : 'Bases empty';
+  }
+
+  function formatCountShort(c) {
+    if (!c || (typeof c.balls !== 'number' && typeof c.strikes !== 'number')) return '';
+    return (typeof c.balls === 'number' ? c.balls : 0) + '-' +
+      (typeof c.strikes === 'number' ? c.strikes : 0);
+  }
+
+  function isValidSource(entry) {
+    if (!entry) return false;
+    var s = entry.timestampSource;
+    return s === 'about.endTime' || s === 'about.startTime' || s === 'playEvent';
+  }
+
+  function parseEventMs(entry) {
+    if (!entry || !isValidSource(entry)) return NaN;
+    var raw = entry.anchorTimestamp || entry.timestamp || entry.eventTimestamp || '';
+    if (!raw) return NaN;
+    var ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+
+  /**
+   * Canonical deterministic newest-first comparator across all pages & logs.
+   * Rows with official source timestamps always precede rows without one.
+   */
+  function compareEntries(a, b) {
+    var at = parseEventMs(a);
+    var bt = parseEventMs(b);
+    var av = Number.isFinite(at);
+    var bv = Number.isFinite(bt);
+    if (av !== bv) return av ? -1 : 1;
+    if (av && at !== bt) return bt - at;
+    var ag = Number(a && a.gamePk) || 0;
+    var bg = Number(b && b.gamePk) || 0;
+    if (ag !== bg) return bg - ag;
+    var ai = Number(a && a.inning) || 0;
+    var bi = Number(b && b.inning) || 0;
+    if (ai !== bi) return bi - ai;
+    var ah = String((a && a.halfInning) || '').toLowerCase() === 'bottom' ? 1 : 0;
+    var bh = String((b && b.halfInning) || '').toLowerCase() === 'bottom' ? 1 : 0;
+    if (ah !== bh) return bh - ah;
+    var aab = typeof (a && a.atBatIndex) === 'number' ? a.atBatIndex : -1;
+    var bab = typeof (b && b.atBatIndex) === 'number' ? b.atBatIndex : -1;
+    if (aab !== bab) return bab - aab;
+    var as = (a && a.reviewScope === 'play') ? 1 : 0;
+    var bs = (b && b.reviewScope === 'play') ? 1 : 0;
+    if (as !== bs) return bs - as;
+    var api = typeof (a && a.playIndex) === 'number' ? a.playIndex : -1;
+    var bpi = typeof (b && b.playIndex) === 'number' ? b.playIndex : -1;
+    if (api !== bpi) return bpi - api;
+    return String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+  }
+
+  /**
+   * Extract a compact official live game state for the Replay Feed status strip.
+   */
+  function extractGameState(feed) {
+    if (!feed || !feed.gameData) return null;
+    var gd = feed.gameData || {};
+    var st = gd.status || {};
+    var ld = feed.liveData || {};
+    var ls = ld.linescore || {};
+    var teams = ls.teams || {};
+    var plays = (ld.plays && ld.plays.allPlays) || [];
+    var cur = plays.length ? plays[plays.length - 1] : null;
+    var curRes = (cur && cur.result) || {};
+    var curAbout = (cur && cur.about) || {};
+    var awayRuns = (teams.away && typeof teams.away.runs === 'number')
+      ? teams.away.runs
+      : (typeof curRes.awayScore === 'number' ? curRes.awayScore : null);
+    var homeRuns = (teams.home && typeof teams.home.runs === 'number')
+      ? teams.home.runs
+      : (typeof curRes.homeScore === 'number' ? curRes.homeScore : null);
+    var offense = ls.offense || {};
+    return {
+      gamePk: (gd.game && gd.game.pk) || feed.gamePk || null,
+      awayAbbr: teamAbbr(gd, 'away'),
+      homeAbbr: teamAbbr(gd, 'home'),
+      abstractState: st.abstractGameState || '',
+      statusCode: st.statusCode || '',
+      detailedState: st.detailedState || '',
+      inReview: isReviewStatus(st),
+      inning: typeof ls.currentInning === 'number' ? ls.currentInning : (curAbout.inning || null),
+      inningHalf: ls.inningHalf || curAbout.halfInning || '',
+      awayScore: awayRuns,
+      homeScore: homeRuns,
+      outs: typeof ls.outs === 'number' ? ls.outs : (cur && cur.count ? cur.count.outs : null),
+      balls: typeof ls.balls === 'number' ? ls.balls : (cur && cur.count ? cur.count.balls : null),
+      strikes: typeof ls.strikes === 'number' ? ls.strikes : (cur && cur.count ? cur.count.strikes : null),
+      batter: (offense.batter && offense.batter.fullName) ||
+        (cur && cur.matchup && cur.matchup.batter && cur.matchup.batter.fullName) || '',
+      pitcher: ((ls.defense && ls.defense.pitcher && ls.defense.pitcher.fullName)) ||
+        (cur && cur.matchup && cur.matchup.pitcher && cur.matchup.pitcher.fullName) || '',
+      runners: {
+        first: (offense.first && offense.first.fullName) || '',
+        second: (offense.second && offense.second.fullName) || '',
+        third: (offense.third && offense.third.fullName) || '',
+      },
+      feedTimeStamp: feedTimecodeIso(feed),
+      metaWait: (feed.metaData && typeof feed.metaData.wait === 'number') ? feed.metaData.wait : null,
+      observedAt: new Date().toISOString(),
+    };
+  }
+
   function challengerInfo(rd, description, gameData, awayAbbr, homeAbbr) {
     var teamId = rd && (rd.challengeTeamId || rd.challengingTeamId);
     var side = teamSideOf(teamId, gameData);
@@ -298,7 +427,7 @@
    * Parse every review/challenge in one game feed.
    * `feed` is the /feed/live payload.
    */
-  function extractGameReviews(feed) {
+  function extractGameReviews(feed, prevSnapshot) {
     if (!feed || !feed.liveData || !feed.liveData.plays) return [];
     var plays = feed.liveData.plays.allPlays || [];
     var gameData = feed.gameData || {};
@@ -306,6 +435,8 @@
     var homeAbbr = teamAbbr(gameData, 'home');
     var gamePk = (gameData.game && gameData.game.pk) || (feed.gamePk || null);
     var counters = counterSnapshot(feed);
+    var feedTs = feedTimecodeIso(feed);
+    var prevPlays = (prevSnapshot && prevSnapshot.plays) || {};
     var items = [];
 
     plays.forEach(function (play, playIdx) {
@@ -411,13 +542,28 @@
           // metadata only and is not used as a substitute event timestamp.
           timestamp: eventTime(about),
           timestampSource: eventTimeSource(about),
+          eventTimestamp: eventTime(about),
+          anchorTimestamp: (about && about.startTime) || eventTime(about),
+          resolvedTimestamp: (!inProgress && about && about.endTime) ? about.endTime : null,
+          feedTimeStamp: feedTs,
           observedAt: new Date().toISOString(),
+          playIndex: d.playIndex === undefined ? null : d.playIndex,
+          runnersBefore: prev ? runnersFromMatchup(prev) : { first: '', second: '', third: '' },
+          runnersAfter: runnersFromMatchup(play),
+          outsBefore: (prev && prev.count && typeof prev.count.outs === 'number') ? prev.count.outs : null,
+          outsAfter: (play.count && typeof play.count.outs === 'number') ? play.count.outs : null,
         };
 
+        var events = Array.isArray(play.playEvents) ? play.playEvents : [];
+        var abKey = String(entry.atBatIndex);
+        var prevSnap = prevPlays[abKey] || null;
+
         if (d.playIndex !== null && d.playIndex !== undefined) {
-          var events = play.playEvents || [];
-          var ev = events[d.playIndex];
+          var ev = events.find(function (item) { return item && item.index === d.playIndex; }) ||
+            events[d.playIndex];
           if (ev) {
+            if (ev.startTime) entry.pitchStartTime = ev.startTime;
+            if (ev.endTime && !inProgress) entry.resolvedTimestamp = ev.endTime;
             if (ev.count) {
               entry.countAfter = { balls: ev.count.balls, strikes: ev.count.strikes };
               if (typeof ev.count.outs === 'number') entry.outsAfter = ev.count.outs;
@@ -426,7 +572,62 @@
               entry.pitchCountBefore = Math.max(0, ev.pitchNumber - 1);
               entry.pitchNumber = ev.pitchNumber;
             }
+            var prevEv = prevSnap && prevSnap.pitchEvents &&
+              (prevSnap.pitchEvents[String(d.playIndex)] ||
+               (typeof ev.pitchNumber === 'number' && prevSnap.pitchEvents['p:' + ev.pitchNumber]));
+            if (prevEv) {
+              entry.beforeState = {
+                observedLive: true,
+                description: prevEv.description || '',
+                count: prevEv.count || null,
+                outs: prevEv.count && typeof prevEv.count.outs === 'number' ? prevEv.count.outs : entry.outsBefore,
+                score: { away: prevSnap.awayScore, home: prevSnap.homeScore },
+                capturedAt: prevEv.capturedAt || prevSnapshot.feedTimeStamp || prevSnapshot.capturedAt || '',
+              };
+            }
+            entry.afterState = {
+              description: (ev.details && ev.details.description) || result.description || '',
+              count: entry.countAfter || null,
+              outs: entry.outsAfter,
+              score: after,
+              runners: entry.runnersAfter,
+              timestamp: ev.endTime || ev.startTime || entry.timestamp || '',
+            };
           }
+        } else {
+          // Whole-play review: grab last pitch startTime as precision secondary stamp,
+          // and capture live beforeState whenever a prior poll saw this play before ruling.
+          for (var ei = events.length - 1; ei >= 0; ei -= 1) {
+            if (events[ei] && events[ei].isPitch && events[ei].startTime) {
+              entry.pitchStartTime = events[ei].startTime;
+              break;
+            }
+          }
+          if (prevSnap && (prevSnap.inReview || !prevSnap.hasReview ||
+              prevSnap.description !== (result.description || '') ||
+              prevSnap.eventType !== (result.eventType || ''))) {
+            entry.beforeState = {
+              observedLive: true,
+              event: prevSnap.event || '',
+              eventType: prevSnap.eventType || '',
+              description: prevSnap.description || '',
+              score: { away: prevSnap.awayScore, home: prevSnap.homeScore },
+              outs: prevSnap.outs,
+              count: prevSnap.count || null,
+              runners: prevSnap.runners || entry.runnersBefore,
+              capturedAt: prevSnapshot.feedTimeStamp || prevSnapshot.capturedAt || '',
+            };
+          }
+          entry.afterState = {
+            event: result.event || '',
+            eventType: result.eventType || '',
+            description: result.description || '',
+            score: after,
+            outs: entry.outsAfter,
+            count: play.count ? { balls: play.count.balls, strikes: play.count.strikes } : null,
+            runners: entry.runnersAfter,
+            timestamp: entry.resolvedTimestamp || entry.timestamp || '',
+          };
         }
         items.push(entry);
       });
@@ -454,9 +655,11 @@
       var about = play.about || {};
       var result = play.result || {};
       var events = Array.isArray(play.playEvents) ? play.playEvents : [];
+      var foundEventPending = false;
       events.forEach(function (ev, evIdx) {
         var type = ev && ev.details ? ev.details.eventType : null;
         if (!type || !OS_PENDING_TYPES[type]) return;
+        foundEventPending = true;
         out.push({
           id: String(gamePk) + ':' + about.atBatIndex + ':os:' + evIdx,
           gamePk: gamePk,
@@ -466,9 +669,11 @@
           halfInning: about.halfInning,
           atBatIndex: about.atBatIndex,
           category: 'os_pending',
+          eventType: type,
           label: OS_PENDING_TYPES[type],
           reason: (ev.details && ev.details.description) || result.description ||
             'Official Scorer Ruling Pending',
+          description: result.description || (ev.details && ev.details.description) || '',
           outcome: 'Pending',
           inProgress: true,
           isOverturned: false,
@@ -487,11 +692,61 @@
           },
           timestamp: eventTime(about),
           timestampSource: eventTimeSource(about),
+          eventTimestamp: ev.startTime || eventTime(about),
+          anchorTimestamp: (about && about.startTime) || eventTime(about),
+          feedTimeStamp: feedTimecodeIso(feed),
           observedAt: new Date().toISOString(),
           note: 'A pending official-scorer ruling decides how the play is charged; ' +
             'it never removes a run from the score.',
         });
       });
+      if (!foundEventPending && result.eventType && OS_PENDING_TYPES[result.eventType]) {
+        var pitchTs = '';
+        for (var pi = events.length - 1; pi >= 0; pi -= 1) {
+          if (events[pi] && events[pi].isPitch && events[pi].startTime) {
+            pitchTs = events[pi].startTime;
+            break;
+          }
+        }
+        out.push({
+          id: String(gamePk) + ':' + about.atBatIndex + ':os:play',
+          gamePk: gamePk,
+          awayAbbr: awayAbbr,
+          homeAbbr: homeAbbr,
+          inning: about.inning,
+          halfInning: about.halfInning,
+          atBatIndex: about.atBatIndex,
+          category: 'os_pending',
+          eventType: result.eventType,
+          label: OS_PENDING_TYPES[result.eventType],
+          reason: result.description || 'Official Scorer Ruling Pending',
+          description: result.description || '',
+          outcome: 'Pending',
+          inProgress: true,
+          isOverturned: false,
+          runsAtRisk: 0,
+          scoringRunners: [],
+          scoreBefore: scoreBeforePlay(playIdx > 0 ? plays[playIdx - 1] : null),
+          scoreActual: scoreFromResult(play),
+          possibleAfter: null,
+          batter: {
+            id: (play.matchup && play.matchup.batter && play.matchup.batter.id) || null,
+            name: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
+          },
+          pitcher: {
+            id: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.id) || null,
+            name: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
+          },
+          timestamp: eventTime(about),
+          timestampSource: eventTimeSource(about),
+          eventTimestamp: pitchTs || eventTime(about),
+          anchorTimestamp: (about && about.startTime) || eventTime(about),
+          feedTimeStamp: feedTimecodeIso(feed),
+          observedAt: new Date().toISOString(),
+          note: 'A pending official-scorer ruling decides how the play is charged; ' +
+            'it never removes a run from the score.',
+        });
+      }
     });
     return out;
   }
@@ -509,34 +764,80 @@
       feed.liveData.plays.allPlays) || [];
     var gameData = (feed && feed.gameData) || {};
     var snap = {
-      gamePk: (gameData.game && gameData.game.pk) || null,
+      gamePk: (gameData.game && gameData.game.pk) || feed.gamePk || null,
       awayAbbr: teamAbbr(gameData, 'away'),
       homeAbbr: teamAbbr(gameData, 'home'),
+      feedTimeStamp: feedTimecodeIso(feed),
+      capturedAt: new Date().toISOString(),
       plays: {},
     };
     plays.forEach(function (play, idx) {
       var about = play.about || {};
       var result = play.result || {};
       var key = String(about.atBatIndex === undefined ? idx : about.atBatIndex);
-      var errorRunners = (Array.isArray(play.runners) ? play.runners : []).filter(function (r) {
+      var runnersArr = Array.isArray(play.runners) ? play.runners : [];
+      var errorRunners = runnersArr.filter(function (r) {
         var mr = (r && r.details && r.details.movementReason) || '';
         return /error/i.test(mr);
       }).length;
+      var earnedRuns = runnersArr.filter(function (r) {
+        return r && r.details && r.details.isScoringEvent === true && r.details.earned === true;
+      }).length;
+      var unearnedRuns = runnersArr.filter(function (r) {
+        return r && r.details && r.details.isScoringEvent === true && r.details.earned === false;
+      }).length;
+      var events = Array.isArray(play.playEvents) ? play.playEvents : [];
+      var pitchEvents = {};
+      var hasPendingEv = false;
+      var pitchTs = '';
+      events.forEach(function (ev, evIdx) {
+        if (!ev) return;
+        var evType = ev.details && ev.details.eventType;
+        if (evType && OS_PENDING_TYPES[evType]) hasPendingEv = true;
+        if (ev.isPitch && ev.startTime) pitchTs = ev.startTime;
+        if (ev.isPitch && !ev.reviewDetails) {
+          var evKey = String(typeof ev.index === 'number' ? ev.index : evIdx);
+          var peRec = {
+            description: (ev.details && ev.details.description) || '',
+            count: ev.count ? { balls: ev.count.balls, strikes: ev.count.strikes, outs: ev.count.outs } : null,
+            pitchNumber: typeof ev.pitchNumber === 'number' ? ev.pitchNumber : null,
+            capturedAt: ev.endTime || ev.startTime || snap.feedTimeStamp || '',
+          };
+          pitchEvents[evKey] = peRec;
+          if (typeof ev.pitchNumber === 'number') pitchEvents['p:' + ev.pitchNumber] = peRec;
+        }
+      });
+      var isPending = !!(OS_PENDING_TYPES[result.eventType] || hasPendingEv);
+      var prev = idx > 0 ? plays[idx - 1] : null;
+      var prevScore = scoreBeforePlay(prev);
       snap.plays[key] = {
         eventType: result.eventType || '',
         event: result.event || '',
+        isComplete: about.isComplete === true,
+        isPending: isPending,
+        hasReview: !!play.reviewDetails,
+        inReview: !!(play.reviewDetails && play.reviewDetails.inProgress === true),
         isOut: result.isOut === true,
         outs: (play.count && typeof play.count.outs === 'number') ? play.count.outs : null,
+        count: play.count ? { balls: play.count.balls, strikes: play.count.strikes } : null,
         description: result.description || '',
         rbi: typeof result.rbi === 'number' ? result.rbi : null,
         awayScore: typeof result.awayScore === 'number' ? result.awayScore : null,
         homeScore: typeof result.homeScore === 'number' ? result.homeScore : null,
+        prevAwayScore: prevScore.away,
+        prevHomeScore: prevScore.home,
         errors: errorRunners,
+        earnedRuns: earnedRuns,
+        unearnedRuns: unearnedRuns,
+        runners: runnersFromMatchup(play),
+        pitchEvents: pitchEvents,
         inning: about.inning,
         halfInning: about.halfInning,
         timestamp: eventTime(about),
         timestampSource: eventTimeSource(about),
+        eventTimestamp: pitchTs || eventTime(about),
         batter: (play.matchup && play.matchup.batter && play.matchup.batter.fullName) || '',
+        pitcher: (play.matchup && play.matchup.pitcher && play.matchup.pitcher.fullName) || '',
       };
     });
     return snap;
@@ -544,14 +845,15 @@
 
   var OUT_EVENTS = {
     groundout: true, flyout: true, lineout: true, popout: true, strikeout: true,
-    forceout: true, grounded_into_dp: true, sac_fly: true, sac_bunt: true,
+    forceout: true, force_out: true, grounded_into_dp: true, grounded_into_double_play: true,
+    sac_fly: true, sac_bunt: true,
     field_out: true, double_play: true, triple_play: true, fielders_choice_out: true,
   };
 
   /**
    * Diff two snapshots. Returns { changes: [], irregularities: [] }.
-   * A change needs an observable reclassification; a description/RBI/score edit
-   * without one is an irregularity that is surfaced, never silently applied.
+   * Skips incomplete live plate appearances getting their first classification
+   * unless previously marked Official Scorer Ruling Pending.
    */
   function diffSnapshots(prev, next) {
     var changes = [];
@@ -562,10 +864,16 @@
       var before = prev.plays[key];
       var after = next.plays[key];
       if (!before) return;
+      // Ignore normal first completion of an in-progress live plate appearance.
+      if (!before.isComplete && !before.eventType && !before.isPending) return;
+      var earnedChanged = (typeof before.earnedRuns === 'number' && typeof after.earnedRuns === 'number' &&
+        (before.earnedRuns !== after.earnedRuns || before.unearnedRuns !== after.unearnedRuns));
+      var fromPending = !!(before.isPending && !after.isPending && after.eventType);
       var reclassified = before.eventType !== after.eventType ||
         (before.isOut !== after.isOut) ||
         (before.outs !== null && after.outs !== null && before.outs !== after.outs) ||
-        (before.errors !== after.errors);
+        (before.errors !== after.errors) ||
+        earnedChanged || fromPending;
       if (reclassified) {
         changes.push({
           id: String(next.gamePk) + ':' + key + ':score',
@@ -576,14 +884,34 @@
           halfInning: after.halfInning,
           atBatIndex: Number(key),
           batter: after.batter,
+          pitcher: after.pitcher || '',
           category: 'scoring_change',
           label: 'Official Scoring Change',
-          from: { event: before.event, eventType: before.eventType, isOut: before.isOut },
-          to: { event: after.event, eventType: after.eventType, isOut: after.isOut },
+          fromPending: fromPending,
+          earnedChanged: earnedChanged,
+          from: {
+            event: before.event,
+            eventType: before.eventType,
+            isOut: before.isOut,
+            description: before.description || '',
+            earnedRuns: before.earnedRuns,
+            unearnedRuns: before.unearnedRuns,
+          },
+          to: {
+            event: after.event,
+            eventType: after.eventType,
+            isOut: after.isOut,
+            description: after.description || '',
+            earnedRuns: after.earnedRuns,
+            unearnedRuns: after.unearnedRuns,
+          },
           description: after.description,
+          scoreBefore: { away: after.prevAwayScore, home: after.prevHomeScore },
           scoreActual: { away: after.awayScore, home: after.homeScore },
           timestamp: after.timestamp || null,
           timestampSource: after.timestampSource || null,
+          eventTimestamp: after.eventTimestamp || after.timestamp || null,
+          feedTimeStamp: next.feedTimeStamp || '',
           observedAt: new Date().toISOString(),
           note: 'Observed by diffing consecutive StatsAPI polls; the payload carries no ' +
             'scoring-change marker.',
@@ -675,6 +1003,10 @@
     snapshotPlays: snapshotPlays,
     diffSnapshots: diffSnapshots,
     diffCounters: diffCounters,
+    compareEntries: compareEntries,
+    extractGameState: extractGameState,
+    formatRunnersShort: formatRunnersShort,
+    formatCountShort: formatCountShort,
     OUT_EVENTS: OUT_EVENTS,
     OS_PENDING_TYPES: OS_PENDING_TYPES,
   };

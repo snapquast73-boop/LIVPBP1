@@ -218,16 +218,6 @@ input[type="date"] {
 .pill-review { background: var(--red-bg); color: #ff7b72; }
 .pill-risk { background: var(--amber-bg); color: #e3b341; }
 
-/* The clock time an event actually happened (official feed), shown on each
-   Replay Feed / Scoring Log card so the list reads chronologically top-to-bottom. */
-.evt-time {
-  margin-left: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
 .team-row {
   display: flex;
   align-items: center;
@@ -641,6 +631,207 @@ input[type="date"] {
 .live-dot.stale { background: var(--amber); }
 .pitching-table { margin-top: 10px; }
 
+/* --- official event timestamps & audio/poll controls -------------------- */
+.event-time {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.feed-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.tracker-wording {
+  align-items: flex-start;
+}
+.tracker-wording > span:first-child {
+  flex: 0 0 auto;
+  min-width: 112px;
+}
+.tracker-wording > span:last-child {
+  text-align: right;
+  max-width: 78%;
+}
+.btn-active {
+  border-color: rgba(46, 160, 67, 0.65);
+  background: rgba(46, 160, 67, 0.16);
+  color: #e6edf3;
+}
+.abs-sound-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 4px;
+  user-select: none;
+}
+.poll-select {
+  font-size: 12px;
+  cursor: pointer;
+}
+.sound-feedback {
+  display: none;
+  max-width: 1100px;
+  margin: 8px auto 0;
+  padding: 7px 14px;
+  font-size: 12px;
+  color: #a5d6ff;
+  background: rgba(56, 139, 253, 0.12);
+  border: 1px solid rgba(56, 139, 253, 0.35);
+  border-radius: var(--radius);
+}
+.sound-feedback.visible { display: block; }
+
+/* --- live monitored games second-precision snapshot bar ----------------- */
+.live-states-bar {
+  margin-top: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+}
+.live-states-head {
+  font-size: 12px;
+  font-weight: 700;
+  color: #56d364;
+  margin-bottom: 8px;
+}
+.live-states-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.live-state-chip {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+.live-state-chip.in-review {
+  border-color: rgba(224, 49, 49, 0.7);
+  background: var(--red-bg);
+}
+.live-state-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.risk-text { color: #ffdcd7; font-weight: 700; margin-top: 2px; }
+
+/* --- decoupled Official Scoring Log page (scoring.html) ----------------- */
+.scoring-main { max-width: 1240px; }
+.scoring-intro h1 {
+  margin: 0 0 6px;
+  font-size: 20px;
+}
+.scoring-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.import-lbl { cursor: pointer; display: inline-flex; align-items: center; }
+.btn-danger-subtle { color: #ff7b72; }
+.scoring-notice {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(56, 139, 253, 0.12);
+  border: 1px solid rgba(56, 139, 253, 0.35);
+  color: #a5d6ff;
+}
+.changes-api-result { margin-top: 8px; }
+.saved-dates-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.date-chip {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.date-chip.active {
+  border-color: #58a6ff;
+  background: rgba(88, 166, 255, 0.16);
+}
+.date-chip .badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #e3b341;
+  margin-left: 4px;
+}
+.scoring-filter-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 10px 0;
+}
+.scoring-search-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.scoring-search {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  min-width: 210px;
+}
+.panel-head-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.scoring-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.scoring-table th,
+.scoring-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.scoring-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pill-change {
+  background: rgba(210, 153, 34, 0.18);
+  color: #e3b341;
+  border: 1px solid rgba(210, 153, 34, 0.5);
+}
+
 .scoring-log-panel {
   margin-top: 18px;
   padding: 14px;
@@ -658,27 +849,12 @@ input[type="date"] {
 .scoring-log-head h2 { margin: 0; font-size: 18px; }
 .scoring-log-head p { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
 .scoring-log-panel .tabs { margin: 0; }
-.scoring-table-wrap { overflow-x: auto; }
-.scoring-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-  text-align: left;
-}
-.scoring-table th, .scoring-table td {
-  padding: 9px 10px;
-  vertical-align: top;
-  border-bottom: 1px solid var(--border);
-}
-.scoring-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
-.scoring-table td:first-child { white-space: nowrap; }
-.scoring-table td:nth-child(4) { min-width: 220px; }
-.scoring-table tr:last-child td { border-bottom: 0; }
-.event-time { font-variant-numeric: tabular-nums; }
 
 @media (max-width: 640px) {
   .atbat { grid-template-columns: 1fr; }
   .forecast-head { grid-template-columns: 1fr; }
+  .tracker-wording { flex-direction: column; gap: 2px; }
+  .tracker-wording > span:last-child { text-align: left; max-width: 100%; }
 }
 
 /* --- event time, alert status, scoring log ------------------------------ */

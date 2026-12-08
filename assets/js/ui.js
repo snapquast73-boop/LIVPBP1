@@ -55,6 +55,15 @@
     return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   }
 
+  function formatTimeSeconds(isoStr) {
+    if (!isoStr) return '';
+    var d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString(undefined, {
+      hour: 'numeric', minute: '2-digit', second: '2-digit',
+    });
+  }
+
   function formatDateTime(isoStr) {
     if (!isoStr) return '';
     var d = new Date(isoStr);
@@ -62,6 +71,47 @@
     return d.toLocaleString(undefined, {
       month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
     });
+  }
+
+  function formatDateTimeSeconds(isoStr) {
+    if (!isoStr) return '';
+    var d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, {
+      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+    });
+  }
+
+  function parseIsoMs(isoStr) {
+    if (!isoStr) return NaN;
+    var ms = Date.parse(String(isoStr));
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+
+  /**
+   * Semantic <time> tag displaying an official timestamp down to the second,
+   * with the exact UTC ISO string in `title` for verification.
+   */
+  function formatTimeTag(isoStr, labelPrefix) {
+    var display = formatTimeSeconds(isoStr);
+    if (!display) return '';
+    var prefix = labelPrefix ? esc(labelPrefix) + ' ' : '';
+    return '<time class="event-time" datetime="' + esc(isoStr) +
+      '" title="Official timestamp (UTC): ' + esc(isoStr) + '">' +
+      prefix + esc(display) + '</time>';
+  }
+
+  /**
+   * Strip technical payload debug strings or internal observer notes if any
+   * exist in legacy persisted browser storage rows.
+   */
+  function sanitizeBloat(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/Official payload:\s*reviewType[^.\n]*\.?/gi, '')
+      .replace(/Before-review score was not observed for\s+[^\n.]*(?:\([^)]*\))?\.?/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
   }
 
   /* ------------------------------------------------------------------ images */
@@ -201,7 +251,12 @@
     shiftDate: shiftDate,
     formatDateLabel: formatDateLabel,
     formatTime: formatTime,
+    formatTimeSeconds: formatTimeSeconds,
     formatDateTime: formatDateTime,
+    formatDateTimeSeconds: formatDateTimeSeconds,
+    formatTimeTag: formatTimeTag,
+    parseIsoMs: parseIsoMs,
+    sanitizeBloat: sanitizeBloat,
     teamLogoUrl: teamLogoUrl,
     teamLogoFallbackUrl: teamLogoFallbackUrl,
     teamLogoImg: teamLogoImg,

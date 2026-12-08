@@ -29,10 +29,26 @@
       entries: [],
       order: [],
       snapshots: {},
+      gameStates: {},
       irregularities: {},
       grace: {},
       settled: [],
     };
+  }
+
+  function cleanText(val) {
+    if (typeof val !== 'string') return val;
+    return (global.UI && typeof global.UI.sanitizeBloat === 'function')
+      ? global.UI.sanitizeBloat(val)
+      : val;
+  }
+
+  function sanitizeRow(row) {
+    if (!row || typeof row !== 'object') return row;
+    var copy = Object.assign({}, row);
+    if (typeof copy.note === 'string') copy.note = cleanText(copy.note);
+    if (typeof copy.detail === 'string') copy.detail = cleanText(copy.detail);
+    return copy;
   }
 
   function parsedTime(value) {
@@ -45,8 +61,9 @@
   // sort last; observedAt is never substituted into the feed chronology.
   function eventSortTime(row) {
     if (!row || (row.timestampSource !== 'about.endTime' &&
-      row.timestampSource !== 'about.startTime')) return null;
-    return parsedTime(row.timestamp);
+      row.timestampSource !== 'about.startTime' &&
+      row.timestampSource !== 'playEvent')) return null;
+    return parsedTime(row.anchorTimestamp || row.timestamp);
   }
 
   function observationTime(row) {
@@ -59,8 +76,34 @@
     var timeB = eventSortTime(b);
     if (timeA !== timeB) return (timeB === null ? -Infinity : timeB) -
       (timeA === null ? -Infinity : timeA);
+    if (global.Reviews && typeof global.Reviews.compareEntries === 'function') {
+      return global.Reviews.compareEntries(a, b);
+    }
     // Deterministic ties prevent repaint order from depending on object-key order.
     return String(a.id || '').localeCompare(String(b.id || ''));
+  }
+
+  function mergeRowPair(prev, row) {
+    var incomingNewer = !prev || (observationTime(row) || 0) >= (observationTime(prev) || 0) ||
+      (prev.inProgress === true && row.inProgress === false);
+    if (!prev) return sanitizeRow(row);
+    var older = incomingNewer ? prev : row;
+    var newer = incomingNewer ? row : prev;
+    var out = Object.assign({}, older, newer);
+    // Keep immutable official anchorTimestamp so an entry never jumps when resolved.
+    if (older.anchorTimestamp && parsedTime(older.anchorTimestamp) !== null) {
+      out.anchorTimestamp = older.anchorTimestamp;
+    }
+    // Preserve live-observed pre-review state once captured.
+    if (older.beforeState && older.beforeState.observedLive &&
+        !(newer.beforeState && newer.beforeState.observedLive)) {
+      out.beforeState = older.beforeState;
+    }
+    // Preserve multi-step history when present.
+    if (Array.isArray(older.history) && (!Array.isArray(newer.history) || older.history.length > newer.history.length)) {
+      out.history = older.history;
+    }
+    return sanitizeRow(out);
   }
 
   function normalize(payload, dateStr) {
@@ -70,10 +113,7 @@
     }) : [];
     var byId = {};
     entries.forEach(function (row) {
-      var previous = byId[row.id];
-      if (!previous || (observationTime(row) || 0) >= (observationTime(previous) || 0)) {
-        byId[row.id] = row;
-      }
+      byId[row.id] = mergeRowPair(byId[row.id], row);
     });
     var deduped = Object.keys(byId).map(function (id) { return byId[id]; });
     deduped.sort(newestFirst);
@@ -84,6 +124,7 @@
       entries: deduped.slice(0, MAX_ROWS),
       order: Array.isArray(payload.order) ? payload.order : [],
       snapshots: (payload.snapshots && typeof payload.snapshots === 'object') ? payload.snapshots : {},
+      gameStates: (payload.gameStates && typeof payload.gameStates === 'object') ? payload.gameStates : {},
       irregularities: (payload.irregularities && typeof payload.irregularities === 'object')
         ? payload.irregularities : {},
       grace: (payload.grace && typeof payload.grace === 'object') ? payload.grace : {},
@@ -107,14 +148,38 @@
     }
   }
 
+  function compactSnapshots(snaps) {
+    var out = {};
+    Object.keys(snaps || {}).forEach(function (pk) {
+      var s = snaps[pk];
+      if (!s || !s.plays) return;
+      var plays = {};
+      Object.keys(s.plays).forEach(function (ab) {
+        var p = Object.assign({}, s.plays[ab]);
+        delete p.pitchEvents;
+        plays[ab] = p;
+      });
+      out[pk] = Object.assign({}, s, { plays: plays });
+    });
+    return out;
+  }
+
   function writeLocal(log) {
+    var norm = normalize(log, log.date);
     try {
-      localStorage.setItem(PREFIX + log.date, JSON.stringify(normalize(log, log.date)));
+      localStorage.setItem(PREFIX + log.date, JSON.stringify(norm));
       pruneOldDates();
       return true;
     } catch (err) {
-      console.warn('FeedLog: failed to save log for', log.date, err);
-      return false;
+      try {
+        pruneOldDates();
+        norm.snapshots = compactSnapshots(norm.snapshots);
+        localStorage.setItem(PREFIX + log.date, JSON.stringify(norm));
+        return true;
+      } catch (err2) {
+        console.warn('FeedLog: failed to save log for', log.date, err2);
+        return false;
+      }
     }
   }
 
@@ -138,8 +203,7 @@
     var incoming = normalize(b || {}, base.date);
     var byId = {};
     base.entries.concat(incoming.entries).forEach(function (row) {
-      var prev = byId[row.id];
-      if (!prev || (observationTime(row) || 0) >= (observationTime(prev) || 0)) byId[row.id] = row;
+      byId[row.id] = mergeRowPair(byId[row.id], row);
     });
     var merged = emptyLog(base.date);
     merged.entries = Object.keys(byId).map(function (k) { return byId[k]; });
@@ -149,6 +213,7 @@
       return base.order.indexOf(k) === -1;
     }));
     merged.snapshots = Object.assign({}, incoming.snapshots, base.snapshots);
+    merged.gameStates = Object.assign({}, base.gameStates, incoming.gameStates);
     merged.irregularities = Object.assign({}, incoming.irregularities, base.irregularities);
     merged.grace = Object.assign({}, incoming.grace, base.grace);
     merged.settled = base.settled.concat(incoming.settled.filter(function (k) {
