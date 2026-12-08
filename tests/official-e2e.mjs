@@ -677,7 +677,7 @@ check('the published pages declare the client scripts the upload declared', () =
     'reviews.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
       'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/reviews-feed.js'],
     'scoring.html': ['assets/css/style.css', 'assets/js/api.js', 'assets/js/ui.js',
-      'assets/js/reviews.js', 'assets/js/feed-log.js', 'assets/js/scoring-log.js'],
+      'assets/js/reviews.js', 'assets/js/scoring-log.js', 'assets/js/scoring-page.js'],
   };
   for (const [page, refs] of Object.entries(required)) {
     const html = fs.readFileSync(path.join(root, page), 'utf8');
@@ -690,8 +690,9 @@ check('page script order puts dependencies before their users', () => {
   // (a new leaf module) is ranked with the previous one's group.
   const rank = {
     'api.js': 1, 'ui.js': 2, 'feed-order.js': 3, 'alert-sound.js': 3,
-    'reviews.js': 4, 'feed-log.js': 5, 'feed-log-scoring.js': 5, 'props.js': 6,
-    'game.js': 7, 'scoreboard.js': 7, 'reviews-feed.js': 7, 'scoring-log.js': 7,
+    'reviews.js': 4, 'feed-log.js': 5, 'feed-log-scoring.js': 5, 'scoring-log.js': 5,
+    'props.js': 6,
+    'game.js': 7, 'scoreboard.js': 7, 'reviews-feed.js': 7, 'scoring-page.js': 7,
   };
   for (const page of fs.readdirSync(root).filter((f) => f.endsWith('.html'))) {
     const html = fs.readFileSync(path.join(root, page), 'utf8');
