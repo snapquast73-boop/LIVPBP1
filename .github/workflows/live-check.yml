@@ -42,12 +42,13 @@ jobs:
           if [[ "$EVENT" == "pull_request" ]]; then base=http://127.0.0.1:8000/; fi
           echo "Probing $base"
 
-          files="index.html game.html reviews.html flagged.html 404.html
+          files="index.html game.html reviews.html scoring.html flagged.html 404.html
                  SOURCE-PROVENANCE.md docs/verification-report.md
                  docs/api-compliance.md docs/scoring-changes.md
                  assets/css/style.css assets/js/api.js assets/js/ui.js assets/js/reviews.js
                  assets/js/feed-log.js assets/js/scoreboard.js assets/js/props.js
-                 assets/js/game.js assets/js/reviews-feed.js"
+                 assets/js/game.js assets/js/reviews-feed.js
+                 assets/js/scoring-log.js assets/js/scoring-page.js"
           fail=0
           for file in $files; do
             code=$(curl --silent --show-error --retry 3 --output "$RUNNER_TEMP/body" \
@@ -70,6 +71,8 @@ jobs:
                               || { echo "FAIL game.html does not load game.js"; fail=1; } ;;
               reviews.html) grep -q 'src="assets/js/reviews-feed.js"' "$RUNNER_TEMP/body" \
                               || { echo "FAIL reviews.html does not load reviews-feed.js"; fail=1; } ;;
+              scoring.html) grep -q 'src="assets/js/scoring-page.js"' "$RUNNER_TEMP/body" \
+                              || { echo "FAIL scoring.html does not load scoring-page.js"; fail=1; } ;;
             esac
             [[ "$fail" == 0 ]] && echo "OK $file"
           done
